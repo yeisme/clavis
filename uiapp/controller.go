@@ -103,14 +103,19 @@ type Options struct {
 	AuditLog         *automation.AuditLog
 	// MCPManager is an optional lifecycle seam. The controller never auto-starts
 	// configured servers; callers explicitly manage opted-in servers.
-	MCPManager        MCPManager
-	WorkPool          *runtimecoord.WorkPool
-	Telemetry         *telemetry.Collector
-	CaptureAssets     *storage.CaptureAssetStore
-	Recorder          capture.Recorder
-	OnOpenPinWindow   func(id string)
-	OnUpdatePinWindow func(st PinWindowState)
-	OnClosePinWindow  func(id string)
+	MCPManager           MCPManager
+	WorkPool             *runtimecoord.WorkPool
+	Telemetry            *telemetry.Collector
+	CaptureAssets        *storage.CaptureAssetStore
+	Recorder             capture.Recorder
+	DBPool               *storage.DBPool
+	MediaDir             string
+	DaemonHealthProvider func() ConsoleDaemonHealth
+	OnOpenPinWindow      func(id string)
+	OnUpdatePinWindow    func(st PinWindowState)
+	OnClosePinWindow     func(id string)
+	OnOpenConsoleWindow  func()
+	OnCloseConsoleWindow func()
 }
 
 // uiViewState holds UI-thread widget handles and ephemeral view state.
@@ -296,24 +301,30 @@ type AppController struct {
 	vaultAudit    *secrets.MemoryAuditSink
 	vaultMetaPath string
 
-	aiCancel          context.CancelFunc
-	aiDone            func()
-	runtime           *runtimecoord.Registry
-	runtimeCtx        context.Context
-	runtimeCancel     context.CancelFunc
-	workPool          *runtimecoord.WorkPool
-	telemetry         *telemetry.Collector
-	captureAssets     *storage.CaptureAssetStore
-	recorder          capture.Recorder
-	OnOpenPinWindow   func(id string)
-	OnUpdatePinWindow func(st PinWindowState)
-	OnClosePinWindow  func(id string)
-	pinMgr            pinManagerState
-	timerMgr          activeTimerState
-	aiGen             uint64
-	aiOriginBundleID  string
-	aiOriginProcess   string
-	transform         *inplaceSession
+	aiCancel             context.CancelFunc
+	aiDone               func()
+	runtime              *runtimecoord.Registry
+	runtimeCtx           context.Context
+	runtimeCancel        context.CancelFunc
+	workPool             *runtimecoord.WorkPool
+	telemetry            *telemetry.Collector
+	captureAssets        *storage.CaptureAssetStore
+	recorder             capture.Recorder
+	dbPool               *storage.DBPool
+	mediaDir             string
+	daemonHealthProvider func() ConsoleDaemonHealth
+	OnOpenPinWindow      func(id string)
+	OnUpdatePinWindow    func(st PinWindowState)
+	OnClosePinWindow     func(id string)
+	OnOpenConsoleWindow  func()
+	OnCloseConsoleWindow func()
+	pinMgr               pinManagerState
+	timerMgr             activeTimerState
+	console              consoleState
+	aiGen                uint64
+	aiOriginBundleID     string
+	aiOriginProcess      string
+	transform            *inplaceSession
 
 	// Workflow cancellation and lifecycle guards. A controller owns at most one
 	// active workflow run; starting or stopping another run invalidates the old
@@ -563,9 +574,14 @@ func NewAppController(opts Options) *AppController {
 		telemetry:                opts.Telemetry,
 		captureAssets:            opts.CaptureAssets,
 		recorder:                 opts.Recorder,
+		dbPool:                   opts.DBPool,
+		mediaDir:                 opts.MediaDir,
+		daemonHealthProvider:     opts.DaemonHealthProvider,
 		OnOpenPinWindow:          opts.OnOpenPinWindow,
 		OnUpdatePinWindow:        opts.OnUpdatePinWindow,
 		OnClosePinWindow:         opts.OnClosePinWindow,
+		OnOpenConsoleWindow:      opts.OnOpenConsoleWindow,
+		OnCloseConsoleWindow:     opts.OnCloseConsoleWindow,
 		uiState: uiViewState{
 			imeRuleModeDraft: config.IMEModeASCII,
 		},

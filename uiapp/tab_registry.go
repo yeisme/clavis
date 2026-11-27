@@ -186,6 +186,7 @@ func (a *AppController) refreshActiveHubSources() {
 		a.retryClipboardStats()
 		a.retryLexiconHits()
 		a.AgentRefresh()
+		a.RefreshConsoleAsync()
 	}
 }
 

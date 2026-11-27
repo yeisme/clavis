@@ -95,6 +95,12 @@ func Run(args []string, stdout, stderr io.Writer) error {
 			return runRestoreCommand(stdout, stderr, configDir, dataDir, jsonOutput, commandArgs[1:])
 		case "uninstall":
 			return runUninstallCommand(stdout, stderr, configDir, dataDir, jsonOutput, commandArgs[1:])
+		case "db":
+			return runDBCommand(stdout, stderr, dataDir, jsonOutput, commandArgs[1:])
+		case "top":
+			return runTopCommand(stdout, stderr, dataDir, jsonOutput, commandArgs[1:])
+		case "record":
+			return runRecordCommand(stdout, stderr, dataDir, jsonOutput, commandArgs[1:])
 		}
 	}
 	if len(commandArgs) < 2 {
@@ -241,7 +247,7 @@ func defaultConfigDir() string {
 }
 
 func usageError(w io.Writer) error {
-	err := errors.New("usage: clavis [--config-dir DIR] [--data-dir DIR] [--json] action list | workflow list | workflow plan WORKFLOW | compile-dict INPUT -o OUTPUT | sync status|plan|run | doctor | diag export [-o FILE] | diag profile [--out DIR] [--cpu DUR] [--no-cpu] | backup [--out DIR] [--include-secrets] | restore --from DIR [--dry-run] | uninstall [--purge-data] [--backup-dir DIR] [--dry-run]")
+	err := errors.New("usage: clavis [--config-dir DIR] [--data-dir DIR] [--json] action list | workflow list | workflow plan WORKFLOW | compile-dict INPUT -o OUTPUT | sync status|plan|run | doctor | diag export [-o FILE] | diag profile [--out DIR] [--cpu DUR] [--no-cpu] | db stats|check|compact [--vacuum] [--grace DUR] | top [--watch DUR] [--interval DUR] | record [--mode area|window|full] [--duration DUR] [--out FILE] [--format mov|mp4|gif] [--audio] [--clicks] | backup [--out DIR] [--include-secrets] | restore --from DIR [--dry-run] | uninstall [--purge-data] [--backup-dir DIR] [--dry-run]")
 	if w != nil {
 		fmt.Fprintln(w, err)
 	}

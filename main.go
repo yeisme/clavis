@@ -204,6 +204,7 @@ type desktopApp struct {
 	imePillPanel             *mygo.Window
 	inputUI                  *inputEngineUI
 	settingsWin              *mygo.Window
+	consoleWin               *mygo.Window
 	annotateWin              *mygo.Window
 	selectionBar             *mygo.Window
 	selectionBarPayload      uiapp.SelectionBarPayload
@@ -612,31 +613,64 @@ func (a *desktopApp) start() {
 	}
 
 	var captureAssets *storage.CaptureAssetStore
+	var dbPool *storage.DBPool
+	var mediaDir string
+	if mediaStore != nil {
+		mediaDir = mediaStore.Dir
+	}
 	if sqliteStore != nil && sqliteStore.Pool() != nil {
-		captureAssets = storage.NewCaptureAssetStore(sqliteStore.Pool())
+		dbPool = sqliteStore.Pool()
+		captureAssets = storage.NewCaptureAssetStore(dbPool)
 	}
 	recorder := capture.NewRecorder()
 
 	controller := uiapp.NewAppController(uiapp.Options{
-		ConfigStore:       cfgStore,
-		DataDir:           dataDir,
-		LogDir:            diag.DefaultLogDir(),
-		ClipboardStore:    clipStore,
-		AIUsageDaily:      aiUsageDaily,
-		AIUsageRecorder:   aiUsageRecorder,
-		LexiconHitsDaily:  lexiconHitsDaily,
-		LexiconTopWords:   lexiconTopWords,
-		SecretStore:       secretStore,
-		Bridge:            hostBridge,
-		AppProvider:       appProvider,
-		AuditLog:          auditLog,
-		WorkPool:          workPool,
-		Telemetry:         collector,
-		CaptureAssets:     captureAssets,
-		Recorder:          recorder,
-		OnOpenPinWindow:   a.handleOpenPinWindow,
-		OnUpdatePinWindow: a.handleUpdatePinWindow,
-		OnClosePinWindow:  a.handleClosePinWindow,
+		ConfigStore:      cfgStore,
+		DataDir:          dataDir,
+		LogDir:           diag.DefaultLogDir(),
+		ClipboardStore:   clipStore,
+		AIUsageDaily:     aiUsageDaily,
+		AIUsageRecorder:  aiUsageRecorder,
+		LexiconHitsDaily: lexiconHitsDaily,
+		LexiconTopWords:  lexiconTopWords,
+		SecretStore:      secretStore,
+		Bridge:           hostBridge,
+		AppProvider:      appProvider,
+		AuditLog:         auditLog,
+		WorkPool:         workPool,
+		Telemetry:        collector,
+		CaptureAssets:    captureAssets,
+		Recorder:         recorder,
+		DBPool:           dbPool,
+		MediaDir:         mediaDir,
+		DaemonHealthProvider: func() uiapp.ConsoleDaemonHealth {
+			a.mu.Lock()
+			supRef := a.supervisor
+			a.mu.Unlock()
+			if supRef == nil {
+				return uiapp.ConsoleDaemonHealth{}
+			}
+			snap := supRef.Snapshot()
+			return uiapp.ConsoleDaemonHealth{
+				HealthStatus:           snap.HealthStatus,
+				Healthy:                snap.Healthy,
+				AllocMB:                snap.AllocMB,
+				SysMB:                  snap.SysMB,
+				HeapGoalMB:             snap.HeapGoalMB,
+				GCPauseP99Us:           snap.GCPauseP99Us,
+				NumGoroutine:           snap.NumGoroutine,
+				GoroutineLeakSuspected: snap.GoroutineLeakSuspected,
+				Uptime:                 snap.Uptime,
+				CompactionRuns:         snap.CompactionRuns,
+				SelfHealCount:          snap.SelfHealCount,
+				MemorySelfHealCount:    snap.MemorySelfHealCount,
+			}
+		},
+		OnOpenPinWindow:      a.handleOpenPinWindow,
+		OnUpdatePinWindow:    a.handleUpdatePinWindow,
+		OnClosePinWindow:     a.handleClosePinWindow,
+		OnOpenConsoleWindow:  a.handleOpenConsoleWindow,
+		OnCloseConsoleWindow: a.handleCloseConsoleWindow,
 		ClipboardWriter: func(text string) {
 			mygo.Clipboard.WriteText(text)
 		},
@@ -819,6 +853,22 @@ func (a *desktopApp) start() {
 		Dismiss: settingsWin.Hide, RestoreFocus: a.restorePreviousAppFocus,
 	})
 
+	consoleSpec := surfaceSpec(660, uiapp.SurfaceElevationFlat, mygo.VibrancyNone, uiapp.DismissExplicit, uiapp.FocusPreviousApp)
+	consoleSpec.Radius = uiapp.SurfaceRadius{Kind: uiapp.SurfaceRadiusSystem}
+	consoleWin := mygo.NewWindow(uiapp.FloatingSurface(mygo.WindowOptions{
+		Title:     i18n.T("tray.console_window"),
+		Width:     960,
+		Height:    660,
+		MinWidth:  760,
+		MinHeight: 500,
+		Hidden:    true,
+		StateKey:  "console",
+		Content:   ui.View(controller.ConsoleView),
+	}, consoleSpec))
+	a.bindSurface(consoleWin, consoleSpec, uiapp.SurfaceHooks{
+		Dismiss: consoleWin.Hide, RestoreFocus: a.restorePreviousAppFocus,
+	})
+
 	onboardingSpec := surfaceSpec(740, uiapp.SurfaceElevationFlat, mygo.VibrancyNone, uiapp.DismissExplicit, uiapp.FocusPreviousApp)
 	onboardingSpec.Radius = uiapp.SurfaceRadius{Kind: uiapp.SurfaceRadiusSystem}
 	onboardingWin := mygo.NewWindow(uiapp.FloatingSurface(mygo.WindowOptions{
@@ -965,6 +1015,7 @@ func (a *desktopApp) start() {
 	a.promptPanel = promptPanel
 	a.imePillPanel = imePillPanel
 	a.settingsWin = settingsWin
+	a.consoleWin = consoleWin
 	a.selectionBar = selectionBar
 	a.onboardingWin = onboardingWin
 	a.dataDir = dataDir
@@ -1131,10 +1182,11 @@ func (a *desktopApp) raiseAbove(spec uiapp.SurfaceSpec) {
 func (a *desktopApp) documentWindows() []*mygo.Window {
 	a.mu.Lock()
 	settings := a.settingsWin
+	console := a.consoleWin
 	onboarding := a.onboardingWin
 	annotate := a.annotateWin
 	a.mu.Unlock()
-	return []*mygo.Window{settings, onboarding, annotate}
+	return []*mygo.Window{settings, console, onboarding, annotate}
 }
 
 func (a *desktopApp) floatingWindows() []*mygo.Window {
@@ -1324,6 +1376,12 @@ func (a *desktopApp) setupTray() {
 			},
 		},
 		{
+			Label: i18n.T("tray.open_console"),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.handleOpenConsoleWindow()
+			},
+		},
+		{
 			Label: i18n.T("tray.welcome"),
 			Icon:  menuIcon(uiapp.TrayMenuIconGuide),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -1351,6 +1409,8 @@ func (a *desktopApp) setupTray() {
 		"reload":            itemByLabel(menu, i18n.T("common.reload")),
 		"open_config":       itemByLabel(menu, i18n.T("settings.configs.open_dir")),
 		"settings":          itemByLabel(menu, i18n.T("tray.settings")),
+		"open_console":      itemByLabel(menu, i18n.T("tray.open_console")),
+		"unghost_pins":      itemByLabel(menu, i18n.T("tray.unghost_pins")),
 		"welcome":           itemByLabel(menu, i18n.T("tray.welcome")),
 		"quit":              itemByLabel(menu, i18n.T("tray.quit")),
 		"open_at_login":     loginItem,
@@ -1893,6 +1953,9 @@ func (a *desktopApp) syncLanguageFromConfig(cfg config.ClavisConfig) {
 			if a.settingsWin != nil {
 				a.settingsWin.SetTitle(i18n.T("tray.settings_window"))
 			}
+			if a.consoleWin != nil {
+				a.consoleWin.SetTitle(i18n.T("tray.console_window"))
+			}
 			if a.onboardingWin != nil {
 				a.onboardingWin.SetTitle(i18n.T("tray.onboarding_window"))
 			}
@@ -2386,6 +2449,7 @@ func (a *desktopApp) handleRepaint() {
 	capWin := a.capsulePanel
 	promptWin := a.promptPanel
 	setWin := a.settingsWin
+	conWin := a.consoleWin
 	pillWin := a.imePillPanel
 	guideWin := a.onboardingWin
 	annotateWin := a.annotateWin
@@ -2428,6 +2492,9 @@ func (a *desktopApp) handleRepaint() {
 	}
 	if setWin != nil {
 		setWin.Invalidate()
+	}
+	if conWin != nil && conWin.IsVisible() {
+		conWin.Invalidate()
 	}
 	if pillWin != nil && pillWin.IsVisible() {
 		pillWin.Invalidate()
@@ -3123,6 +3190,50 @@ func (a *desktopApp) handleOpenSettings(_ uiapp.SettingsTab) {
 			win.Show()
 			win.Focus()
 			win.Invalidate()
+		})
+	})
+}
+
+func (a *desktopApp) handleOpenConsoleWindow() {
+	a.mu.Lock()
+	ctrl := a.controller
+	a.mu.Unlock()
+	if ctrl != nil {
+		ctrl.RefreshConsoleAsync()
+	}
+	a.goTrack(func(ctx context.Context) {
+		if ctx.Err() != nil || !mygo.App.IsReady() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.mu.Lock()
+			win := a.consoleWin
+			a.mu.Unlock()
+			if win == nil {
+				return
+			}
+			a.recordExternalReturnTarget()
+			mygo.App.Show()
+			win.Show()
+			win.Focus()
+			win.Invalidate()
+		})
+	})
+}
+
+func (a *desktopApp) handleCloseConsoleWindow() {
+	a.goTrack(func(ctx context.Context) {
+		if ctx.Err() != nil || !mygo.App.IsReady() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.mu.Lock()
+			win := a.consoleWin
+			a.mu.Unlock()
+			if win == nil {
+				return
+			}
+			win.Hide()
 		})
 	})
 }

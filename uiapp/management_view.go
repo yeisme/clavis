@@ -98,15 +98,18 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 	a.ensureManageSyncRefresh()
 	a.ensureClipboardStatsRefresh()
 	a.ensureLexiconHitsRefresh()
+	a.ensureConsoleRefresh()
 
 	syncState := a.manageSyncStatusSnapshot()
 	clipStats, _ := a.clipboardStatsSnapshot()
 	lexDays, _, lexLoaded, _ := a.lexiconHitsSnapshot()
 	sessions, diagnostics := a.cachedAgentData()
+	consoleSnap := a.ConsoleSnapshot()
+	activeTab := a.ConsoleTab()
 	zh := i18n.IsChinese()
 
 	ui.Column(c).Key("management-hub-view").Label("management-hub-view").FillWidth().Grow(1).MinHeight(0).Gap(space8).Children(func() {
-		// Header strip: Back + Title + Open Full Settings + Refresh.
+		// Header strip: Back + Title + Pop Out + Refresh + Full Settings.
 		ui.Row(c).FillWidth().Gap(space8).AlignItems(ui.Center).Children(func() {
 			backLbl := pickLang(zh, "返回", "Back")
 			backBtn := ui.ButtonBase(c).Key("manage-back").Label(backLbl).
@@ -124,6 +127,16 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 			renderSemanticIcon(c, "gearshape", IconSize16, secondaryInk(theme))
 			ui.Text(c, pickLang(zh, "运行管理中心", "Operations & Management")).FontSize(typeBody).FontWeight(700).TextColor(theme.Text).SingleLine()
 			ui.Spacer(c)
+
+			popLbl := i18n.T("console.pop_out")
+			popBtn := ui.ButtonBase(c).Key("manage-console-popout").Label(popLbl).
+				Padding(space2, space8).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false)
+			popBtn.Children(func() {
+				ui.Text(c, popLbl).FontSize(typeMeta).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
+			})
+			if popBtn.Clicked() {
+				a.OpenConsoleWindow()
+			}
 
 			refLbl := pickLang(zh, "刷新状态", "Refresh")
 			refBtn := ui.ButtonBase(c).Key("manage-refresh-all").Label(refLbl).
@@ -149,16 +162,25 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 			}
 		})
 
-		// 2x3 operational cards: Sync, Media/Clipboard, Terminal/Agent, Lexicon, AI/Vision, Vault & QuickJump.
+		a.renderConsoleTabBar(c, theme, true)
+
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
-			ui.Grid(c).Columns(2).Gap(space10).FillWidth().Children(func() {
-				a.renderManageSyncCard(c, theme, syncState)
-				a.renderManageMediaCard(c, theme, cfg, clipStats)
-				a.renderManageTerminalCard(c, theme, cfg, sessions, diagnostics)
-				a.renderManageLexiconCard(c, theme, cfg, lexDays, lexLoaded)
-				a.renderManageAICard(c, theme, cfg)
-				a.renderManageVaultQuickJumpCard(c, theme, cfg)
-			})
+			if activeTab == ConsoleTabOverview {
+				ui.Column(c).FillWidth().Gap(space8).Children(func() {
+					a.renderConsoleCompactHealthStrip(c, theme, consoleSnap)
+					// 2x3 operational cards: Sync, Media/Clipboard, Terminal/Agent, Lexicon, AI/Vision, Vault & QuickJump.
+					ui.Grid(c).Columns(2).Gap(space10).FillWidth().Children(func() {
+						a.renderManageSyncCard(c, theme, syncState)
+						a.renderManageMediaCard(c, theme, cfg, clipStats)
+						a.renderManageTerminalCard(c, theme, cfg, sessions, diagnostics)
+						a.renderManageLexiconCard(c, theme, cfg, lexDays, lexLoaded)
+						a.renderManageAICard(c, theme, cfg)
+						a.renderManageVaultQuickJumpCard(c, theme, cfg)
+					})
+				})
+				return
+			}
+			a.renderConsoleBody(c, theme, cfg, activeTab, true)
 		})
 	})
 }
