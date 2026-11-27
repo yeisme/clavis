@@ -587,8 +587,42 @@ func (a *AppController) ConsoleView(c *ui.Context) {
 	}
 }
 
+func consoleIsDegraded(snap ConsoleSnapshot) bool {
+	return snap.Telemetry.Sentinel.LeakSuspected ||
+		snap.Daemon.HealthStatus == "degraded" ||
+		(snap.Daemon.HealthStatus != "" && !snap.Daemon.Healthy)
+}
+
+func (a *AppController) renderConsoleInlineTabs(c *ui.Context, theme *ui.Theme) {
+	active := a.ConsoleTab()
+	for _, tab := range consoleTabsOrder {
+		t := tab
+		lbl := consoleTabLabel(t)
+		bg := tileFill(theme)
+		fg := secondaryInk(theme)
+		if t == active {
+			bg = theme.Accent
+			fg = theme.AccentText
+		}
+		btn := ui.ButtonBase(c).Key("capsule-console-tab-"+string(t)).Label(lbl).
+			Padding(space2, space6).Radius(radiusChip).Background(bg).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
+		btn.Children(func() {
+			ui.Text(c, lbl).FontSize(typeMicro).FontWeight(600).TextColor(fg).SingleLine()
+		})
+		if btn.Clicked() {
+			a.SetConsoleTab(t)
+		}
+	}
+}
+
 func (a *AppController) renderConsoleTabBar(c *ui.Context, theme *ui.Theme, compact bool) {
 	active := a.ConsoleTab()
+	if compact {
+		ui.Row(c).Key("capsule-console-tab-bar").FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
+			a.renderConsoleInlineTabs(c, theme)
+		})
+		return
+	}
 	labels := make([]string, len(consoleTabsOrder))
 	activeIdx := 0
 	for i, tab := range consoleTabsOrder {
@@ -597,11 +631,7 @@ func (a *AppController) renderConsoleTabBar(c *ui.Context, theme *ui.Theme, comp
 			activeIdx = i
 		}
 	}
-	keyPrefix := "console-tab-"
-	if compact {
-		keyPrefix = "capsule-console-tab-"
-	}
-	ui.Row(c).Key(keyPrefix + "bar").FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Key("console-tab-bar").FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
 		kitSegmentedTabs(c, theme, labels, activeIdx, func(idx int) {
 			if idx >= 0 && idx < len(consoleTabsOrder) {
 				a.SetConsoleTab(consoleTabsOrder[idx])
@@ -615,7 +645,7 @@ func (a *AppController) renderConsoleCompactHealthStrip(c *ui.Context, theme *ui
 		AlignItems(ui.Center).Radius(radiusChip).Background(theme.Surface).Border(space1, hairline(theme)).Children(func() {
 		statusLbl := i18n.T("console.status.healthy")
 		tone := chipSuccess
-		if !snap.Daemon.Healthy && snap.Loaded {
+		if consoleIsDegraded(snap) {
 			statusLbl = i18n.T("console.status.degraded")
 			tone = chipWarning
 		}
@@ -686,7 +716,7 @@ func (a *AppController) renderConsoleOverviewTab(c *ui.Context, theme *ui.Theme,
 		}, func() {
 			tone := chipSuccess
 			lbl := i18n.T("console.status.healthy")
-			if !snap.Daemon.Healthy && snap.Loaded {
+			if consoleIsDegraded(snap) {
 				tone = chipWarning
 				lbl = i18n.T("console.status.degraded")
 			}

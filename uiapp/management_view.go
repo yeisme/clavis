@@ -109,30 +109,29 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 	zh := i18n.IsChinese()
 
 	ui.Column(c).Key("management-hub-view").Label("management-hub-view").FillWidth().Grow(1).MinHeight(0).Gap(space8).Children(func() {
-		// Header strip: Back + Title + Pop Out + Refresh + Full Settings.
-		ui.Row(c).FillWidth().Gap(space8).AlignItems(ui.Center).Children(func() {
+		// Header strip: Back + inline Console tabs + Pop Out + Refresh + Full Settings.
+		ui.Row(c).FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
 			backLbl := pickLang(zh, "返回", "Back")
 			backBtn := ui.ButtonBase(c).Key("manage-back").Label(backLbl).
-				Padding(space2, space8).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false)
+				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
 			backBtn.Children(func() {
 				ui.Row(c).Gap(space4).AlignItems(ui.Center).Children(func() {
 					renderSemanticIcon(c, "chevron.left", typeMicro, secondaryInk(theme))
-					ui.Text(c, backLbl).FontSize(typeMeta).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
+					ui.Text(c, backLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
 				})
 			})
 			if backBtn.Clicked() {
 				a.CloseHubSurface()
 			}
 
-			renderSemanticIcon(c, "gearshape", IconSize16, secondaryInk(theme))
-			ui.Text(c, pickLang(zh, "运行管理中心", "Operations & Management")).FontSize(typeBody).FontWeight(700).TextColor(theme.Text).SingleLine()
+			a.renderConsoleInlineTabs(c, theme)
 			ui.Spacer(c)
 
 			popLbl := i18n.T("console.pop_out")
 			popBtn := ui.ButtonBase(c).Key("manage-console-popout").Label(popLbl).
-				Padding(space2, space8).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false)
+				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
 			popBtn.Children(func() {
-				ui.Text(c, popLbl).FontSize(typeMeta).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
+				ui.Text(c, popLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
 			})
 			if popBtn.Clicked() {
 				a.OpenConsoleWindow()
@@ -140,12 +139,9 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 
 			refLbl := pickLang(zh, "刷新状态", "Refresh")
 			refBtn := ui.ButtonBase(c).Key("manage-refresh-all").Label(refLbl).
-				Padding(space2, space8).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false)
+				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
 			refBtn.Children(func() {
-				ui.Row(c).Gap(space4).AlignItems(ui.Center).Children(func() {
-					renderSemanticIcon(c, "arrow.clockwise", typeMicro, secondaryInk(theme))
-					ui.Text(c, refLbl).FontSize(typeMeta).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
-				})
+				renderSemanticIcon(c, "arrow.clockwise", typeMicro, secondaryInk(theme))
 			})
 			if refBtn.Clicked() {
 				a.refreshActiveHubSources()
@@ -153,22 +149,19 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 
 			cfgBtnLbl := pickLang(zh, "完整设置", "Settings")
 			cfgBtn := ui.ButtonBase(c).Key("manage-open-settings").Label(cfgBtnLbl).
-				Padding(space2, space8).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false)
+				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
 			cfgBtn.Children(func() {
-				ui.Text(c, cfgBtnLbl).FontSize(typeMeta).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
+				ui.Text(c, cfgBtnLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
 			})
 			if cfgBtn.Clicked() {
 				a.OpenSettings(SettingsTabGeneral)
 			}
 		})
 
-		a.renderConsoleTabBar(c, theme, true)
-
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
 			if activeTab == ConsoleTabOverview {
 				ui.Column(c).FillWidth().Gap(space8).Children(func() {
-					a.renderConsoleCompactHealthStrip(c, theme, consoleSnap)
-					// 2x3 operational cards: Sync, Media/Clipboard, Terminal/Agent, Lexicon, AI/Vision, Vault & QuickJump.
+					// 2x3 operational cards first so all Management cards remain visible in default Capsule height.
 					ui.Grid(c).Columns(2).Gap(space10).FillWidth().Children(func() {
 						a.renderManageSyncCard(c, theme, syncState)
 						a.renderManageMediaCard(c, theme, cfg, clipStats)
@@ -177,6 +170,7 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 						a.renderManageAICard(c, theme, cfg)
 						a.renderManageVaultQuickJumpCard(c, theme, cfg)
 					})
+					a.renderConsoleCompactHealthStrip(c, theme, consoleSnap)
 				})
 				return
 			}

@@ -103,9 +103,25 @@ func TestConsoleDualModeTabsAndRendering(t *testing.T) {
 	}
 	ctrl.SetConsoleTab(ConsoleTabOverview)
 	capTester.Frame()
-	if !capTester.HasText("Sync Details") || !capTester.HasText(i18n.T("console.pop_out")) {
+	if !capTester.HasText("Sync Details") || !capTester.HasText("Security") || !capTester.HasText(i18n.T("console.pop_out")) {
 		t.Fatalf("expected Management card buttons and Pop Out in Capsule Overview; texts=%v", capTester.Texts())
 	}
+
+	// Verify inline Console tabs and Pop Out stay clickable inside default Capsule size.
+	defW, defH := PreferredCapsuleSize(engine.PhaseOmnibox, ctrl.Config().Main.Appearance)
+	defTester := ui.NewTester(ctrl.CapsuleView, defW, defH)
+	defTester.Frame()
+	if !defTester.HasText(i18n.T("console.pop_out")) {
+		t.Fatalf("expected Pop Out button within default Capsule %dx%d", defW, defH)
+	}
+	if err := defTester.Click(i18n.T("console.tab.perf_db")); err != nil {
+		t.Fatalf("expected Perf & DB inline tab clickable within default Capsule %dx%d: %v", defW, defH, err)
+	}
+	defTester.Frame()
+	if ctrl.ConsoleTab() != ConsoleTabPerfDB {
+		t.Fatalf("expected ConsoleTabPerfDB after click, got %s", ctrl.ConsoleTab())
+	}
+	ctrl.SetConsoleTab(ConsoleTabOverview)
 
 	// 2. Standalone Pop-Out ConsoleView renders all 5 tabs cleanly.
 	poppedOut := false
