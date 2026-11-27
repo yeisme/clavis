@@ -29,6 +29,11 @@ type clipboardStatsReader interface {
 	ClipboardKindStats(context.Context) ([]internalstorage.ClipboardKindStat, error)
 }
 
+type clipboardPageStore interface {
+	ListSummaryPage(ctx context.Context, spec clipboard.ClipboardQuerySpec) ([]clipboard.ClipboardSummary, *clipboard.ClipboardCursor, error)
+	GetContent(ctx context.Context, id string) (string, error)
+}
+
 const (
 	defaultClipboardMirrorLimit      = 50
 	defaultClipboardSearchDebounce   = 50 * time.Millisecond
@@ -36,12 +41,14 @@ const (
 )
 
 type pasteOptions struct {
-	keepOpen bool
+	keepOpen   bool
+	ignoreSelf bool
 }
 
 type clipboardPendingDelete struct {
 	active    bool
 	id        string
+	ids       []string
 	title     string
 	expiresAt time.Time
 	timer     *time.Timer
@@ -144,6 +151,29 @@ func (c *AppController) syncClipboardEntries(ctx context.Context) {
 		}
 	}
 
+	if pageStore, ok := c.ClipboardStore.(clipboardPageStore); ok {
+		summaries, nextCur, err := pageStore.ListSummaryPage(ctx, clipboard.ClipboardQuerySpec{Limit: limit})
+		if err != nil {
+			return
+		}
+		c.clipSyncMu.Lock()
+		c.clipSynced = true
+		c.clipSyncedHasGen = hasGen
+		c.clipSyncedGen = gen
+		c.clipSyncedLimit = limit
+		c.clipNextCursor = nextCur
+		c.clipHasMore = nextCur != nil
+		c.clipLoadingMore = false
+		c.clipSyncMu.Unlock()
+
+		c.invalidateClipboardStats()
+		c.Dispatch(engine.Event{
+			Type:             engine.EventSetClipboardEntries,
+			ClipboardEntries: clipboardSummariesToEntries(summaries),
+		})
+		return
+	}
+
 	items, err := c.ClipboardStore.Recent(ctx, limit)
 	if err != nil {
 		return
@@ -154,6 +184,9 @@ func (c *AppController) syncClipboardEntries(ctx context.Context) {
 	c.clipSyncedHasGen = hasGen
 	c.clipSyncedGen = gen
 	c.clipSyncedLimit = limit
+	c.clipNextCursor = nil
+	c.clipHasMore = false
+	c.clipLoadingMore = false
 	c.clipSyncMu.Unlock()
 
 	c.invalidateClipboardStats()
@@ -161,6 +194,171 @@ func (c *AppController) syncClipboardEntries(ctx context.Context) {
 		Type:             engine.EventSetClipboardEntries,
 		ClipboardEntries: clipboardItemsToEntries(items),
 	})
+}
+
+func clipboardSummariesToEntries(summaries []clipboard.ClipboardSummary) []engine.OmniboxClipboardEntry {
+	entries := make([]engine.OmniboxClipboardEntry, len(summaries))
+	for i, s := range summaries {
+		media := engineClipboardMedia(s.Media)
+		preview := engine.ClipboardEntryPreview{
+			Summary:   s.Preview,
+			Text:      s.Preview,
+			ThumbPath: media.ThumbPath,
+			Decodable: !media.IsMedia() || media.ThumbPath != "" || media.Kind != "image",
+		}
+		if media.IsMedia() {
+			preview.Summary = engine.ClipboardMediaTitle(media, s.Preview)
+			preview.Text = ""
+		}
+		copiedAt := s.UpdatedAt
+		if copiedAt.IsZero() {
+			copiedAt = s.CreatedAt
+		}
+		entries[i] = engine.OmniboxClipboardEntry{
+			ID:               s.ID,
+			Content:          s.Preview,
+			SourceBundleID:   s.SourceBundleID,
+			SourceAppName:    s.SourceAppName,
+			IsPinned:         s.IsPinned,
+			CopiedAt:         copiedAt,
+			FirstCopiedAt:    s.CreatedAt,
+			CopyCount:        max(1, s.CopyCount),
+			ContentTruncated: s.ContentTruncated,
+			ContentBytes:     s.ByteSize,
+			Media:            media,
+			Preview:          preview,
+			Actions:          engine.ClipboardEntryActions{CanPin: !s.IsPinned, CanUnpin: s.IsPinned, CanCopy: true, CanPaste: true, CanDelete: true},
+		}
+	}
+	return entries
+}
+
+// HasMoreClipboardPages reports whether additional keyset pages exist in SQLite storage.
+func (c *AppController) HasMoreClipboardPages() bool {
+	if c == nil {
+		return false
+	}
+	c.clipSyncMu.Lock()
+	defer c.clipSyncMu.Unlock()
+	return c.clipHasMore && c.clipNextCursor != nil
+}
+
+// LoadNextClipboardPage fetches the next keyset-cursor page off the UI thread and appends it.
+func (c *AppController) LoadNextClipboardPage() {
+	if c == nil || c.ClipboardStore == nil {
+		return
+	}
+	pageStore, ok := c.ClipboardStore.(clipboardPageStore)
+	if !ok {
+		return
+	}
+	c.clipSyncMu.Lock()
+	if !c.clipHasMore || c.clipNextCursor == nil || c.clipLoadingMore {
+		c.clipSyncMu.Unlock()
+		return
+	}
+	cur := *c.clipNextCursor
+	limit := c.clipboardMirrorLimit()
+	c.clipLoadingMore = true
+	c.clipSyncMu.Unlock()
+
+	wp := c.workPool
+	run := func(runCtx context.Context) error {
+		summaries, nextCur, err := pageStore.ListSummaryPage(runCtx, clipboard.ClipboardQuerySpec{
+			Limit:  limit,
+			Cursor: &cur,
+		})
+		c.clipSyncMu.Lock()
+		c.clipLoadingMore = false
+		if err == nil {
+			c.clipNextCursor = nextCur
+			c.clipHasMore = nextCur != nil
+		}
+		c.clipSyncMu.Unlock()
+		if err != nil || len(summaries) == 0 {
+			return err
+		}
+		c.Dispatch(engine.Event{
+			Type:             engine.EventAppendClipboardEntries,
+			ClipboardEntries: clipboardSummariesToEntries(summaries),
+		})
+		return nil
+	}
+
+	c.startBackground(func() {
+		if wp != nil {
+			_, _, _ = wp.DoSingleflight(c.lifeCtx(), runtimecoord.LaneIO, "clipboard:next_page", func(rCtx context.Context) (any, error) {
+				return nil, run(rCtx)
+			})
+			return
+		}
+		_ = run(c.lifeCtx())
+	})
+}
+
+// ResolveClipboardContent returns full text for clipboard entry id, consulting the 4 MiB body LRU
+// and falling back to GetContent for truncated/overflow entries.
+func (c *AppController) ResolveClipboardContent(ctx context.Context, id, fallback string) string {
+	id = strings.TrimSpace(id)
+	if c == nil || id == "" {
+		return fallback
+	}
+	if c.clipBodyLRU != nil {
+		if full, ok := c.clipBodyLRU.Get(id); ok {
+			return full
+		}
+	}
+	c.mu.Lock()
+	store := c.ClipboardStore
+	c.mu.Unlock()
+	pageStore, ok := store.(clipboardPageStore)
+	if !ok {
+		return fallback
+	}
+	if ctx == nil {
+		ctx = c.lifeCtx()
+	}
+	full, err := pageStore.GetContent(ctx, id)
+	if err != nil || full == "" {
+		return fallback
+	}
+	if c.clipBodyLRU != nil {
+		c.clipBodyLRU.Put(id, full, int64(len(full)))
+	}
+	return full
+}
+
+// PreviewClipboardText returns cached full body immediately if available, or triggers an
+// asynchronous Singleflight fetch for truncated entries so UI frames never block on disk/gzip.
+func (c *AppController) PreviewClipboardText(id, summary string, truncated bool) (text string, loading bool) {
+	id = strings.TrimSpace(id)
+	if c == nil || id == "" || !truncated {
+		return summary, false
+	}
+	if c.clipBodyLRU != nil {
+		if full, ok := c.clipBodyLRU.Get(id); ok {
+			return full, false
+		}
+	}
+	c.mu.Lock()
+	wp := c.workPool
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return summary, false
+	}
+	c.startBackground(func() {
+		load := func(rCtx context.Context) (any, error) {
+			return c.ResolveClipboardContent(rCtx, id, summary), nil
+		}
+		if wp != nil {
+			_, _, _ = wp.DoSingleflight(c.lifeCtx(), runtimecoord.LaneIO, "clipbody:"+id, load)
+		} else {
+			_, _ = load(c.lifeCtx())
+		}
+		c.triggerRepaint()
+	})
+	return summary, true
 }
 
 func clipboardItemsToEntries(items []clipboard.ClipboardItem) []engine.OmniboxClipboardEntry {
@@ -239,10 +437,7 @@ func (c *AppController) scheduleClipboardSearch(seq uint64, query string, immedi
 		searchCtx, cancel := context.WithCancel(baseCtx)
 		c.clipSearchCancel = cancel
 		c.clipSearchMu.Unlock()
-		c.enqueueClipboardSearchTask(func(context.Context) error {
-			c.executeClipboardSearch(searchCtx, seq, query)
-			return nil
-		})
+		c.dispatchClipboardSearch(searchCtx, seq, query)
 		return
 	}
 
@@ -261,12 +456,25 @@ func (c *AppController) scheduleClipboardSearch(seq uint64, query string, immedi
 		c.clipSearchCancel = cancel
 		c.clipSearchMu.Unlock()
 
-		c.enqueueClipboardSearchTask(func(context.Context) error {
-			c.executeClipboardSearch(searchCtx, seq, query)
-			return nil
-		})
+		c.dispatchClipboardSearch(searchCtx, seq, query)
 	})
 	c.clipSearchMu.Unlock()
+}
+
+func (c *AppController) dispatchClipboardSearch(searchCtx context.Context, seq uint64, query string) {
+	c.mu.Lock()
+	wp := c.workPool
+	c.mu.Unlock()
+	if wp != nil {
+		_ = wp.SubmitLatest(searchCtx, runtimecoord.LaneInteractive, "clipboard:search", func(runCtx context.Context) error {
+			c.executeClipboardSearch(runCtx, seq, query)
+			return nil
+		})
+		return
+	}
+	c.startBackground(func() {
+		c.executeClipboardSearch(searchCtx, seq, query)
+	})
 }
 
 func (c *AppController) refreshActiveClipboardSearch(ctx context.Context) {
@@ -283,6 +491,7 @@ func (c *AppController) refreshActiveClipboardSearch(ctx context.Context) {
 }
 
 func (c *AppController) executeClipboardSearch(ctx context.Context, seq uint64, query string) {
+	searchStart := time.Now()
 	if c.clipSearchSeq.Load() != seq || ctx.Err() != nil {
 		return
 	}
@@ -292,10 +501,16 @@ func (c *AppController) executeClipboardSearch(ctx context.Context, seq uint64, 
 	}
 	c.mu.Lock()
 	searcher := c.ClipboardSearcher
+	tel := c.telemetry
 	c.mu.Unlock()
 	if searcher == nil {
 		return
 	}
+	defer func() {
+		if tel != nil {
+			tel.Observe("clipboard_search", time.Since(searchStart))
+		}
+	}()
 
 	var genBefore uint64
 	var hasGen bool
@@ -577,7 +792,16 @@ func (c *AppController) pasteClipboardTextAsync(text string, onPasted func()) {
 // pasteClipboardTextAsyncWithOptions writes text to the system clipboard and pastes
 // into the foreground app, optionally keeping the Capsule open (⌘↵ continuous paste).
 func (c *AppController) pasteClipboardTextAsyncWithOptions(text string, opts pasteOptions, onPasted func()) {
-	if err := c.writeClipboardText(text); err != nil {
+	writeFn := func() error {
+		return c.writeClipboardText(text)
+	}
+	var err error
+	if opts.ignoreSelf {
+		err = c.ignoreSelfClipboardWrite(writeFn)
+	} else {
+		err = writeFn()
+	}
+	if err != nil {
 		c.ShowToastOrHUD(err.Error())
 		return
 	}
@@ -767,9 +991,6 @@ func (c *AppController) RequestSoftDeleteClipboardItem(item engine.OmniboxItem) 
 	if id == "" {
 		return
 	}
-	// Commit any older pending deletion immediately before replacing it.
-	c.FlushPendingClipboardDelete()
-
 	label := collapseClipboardLine(item.ClipboardContent)
 	if label == "" {
 		label = item.Title
@@ -777,15 +998,35 @@ func (c *AppController) RequestSoftDeleteClipboardItem(item engine.OmniboxItem) 
 	if runes := []rune(label); len(runes) > 36 {
 		label = string(runes[:35]) + "…"
 	}
-	window := c.deleteUndoWindow()
+	c.RequestSoftDeleteClipboardItems([]string{id}, label)
+}
 
+// RequestSoftDeleteClipboardItems hides one or more clipboard items behind a 5s Undo banner.
+func (c *AppController) RequestSoftDeleteClipboardItems(ids []string, label string) {
+	cleanIDs := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			cleanIDs = append(cleanIDs, id)
+		}
+	}
+	if len(cleanIDs) == 0 {
+		return
+	}
+	// Commit any older pending deletion immediately before replacing it.
+	c.FlushPendingClipboardDelete()
+
+	window := c.deleteUndoWindow()
 	c.clipDeleteMu.Lock()
 	if c.clipPendingDelete.timer != nil {
 		c.clipPendingDelete.timer.Stop()
 	}
 	c.clipPendingDelete = clipboardPendingDelete{
 		active:    true,
-		id:        id,
+		id:        cleanIDs[0],
+		ids:       cleanIDs,
 		title:     label,
 		expiresAt: time.Now().Add(window),
 		timer: time.AfterFunc(window, func() {
@@ -819,10 +1060,18 @@ func (c *AppController) isClipboardIDPendingDelete(id string) bool {
 	}
 	c.clipDeleteMu.Lock()
 	defer c.clipDeleteMu.Unlock()
-	return c.clipPendingDelete.active && c.clipPendingDelete.id == id
+	if !c.clipPendingDelete.active {
+		return false
+	}
+	for _, cur := range c.clipPendingDelete.ids {
+		if cur == id {
+			return true
+		}
+	}
+	return c.clipPendingDelete.id == id
 }
 
-// UndoSoftDeleteClipboardItem cancels the pending delete timer and restores the row immediately.
+// UndoSoftDeleteClipboardItem cancels the pending delete timer and restores the row(s) immediately.
 func (c *AppController) UndoSoftDeleteClipboardItem() bool {
 	c.clipDeleteMu.Lock()
 	if !c.clipPendingDelete.active {
@@ -845,25 +1094,37 @@ func (c *AppController) FlushPendingClipboardDelete() {
 		c.clipDeleteMu.Unlock()
 		return
 	}
-	id := c.clipPendingDelete.id
+	ids := append([]string(nil), c.clipPendingDelete.ids...)
+	if len(ids) == 0 && c.clipPendingDelete.id != "" {
+		ids = []string{c.clipPendingDelete.id}
+	}
 	if c.clipPendingDelete.timer != nil {
 		c.clipPendingDelete.timer.Stop()
 	}
 	c.clipPendingDelete = clipboardPendingDelete{}
 	c.clipDeleteMu.Unlock()
 
-	if id != "" {
+	if len(ids) > 0 {
 		c.mu.Lock()
 		closed := c.closed
 		store := c.ClipboardStore
 		c.mu.Unlock()
 		if store != nil && !closed {
 			c.enqueueClipboardTask(func(ctx context.Context) error {
-				err := store.Delete(ctx, id)
-				if err == nil {
+				var firstErr error
+				deleted := false
+				for _, id := range ids {
+					err := store.Delete(ctx, id)
+					if err == nil {
+						deleted = true
+					} else if firstErr == nil {
+						firstErr = err
+					}
+				}
+				if deleted {
 					c.invalidateClipboardStats()
 				}
-				return err
+				return firstErr
 			})
 		}
 	}

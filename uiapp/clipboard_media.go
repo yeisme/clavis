@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -18,6 +19,7 @@ import (
 	"github.com/yeisme/clavis/pkg/core/clipboard"
 	"github.com/yeisme/clavis/pkg/core/engine"
 	"github.com/yeisme/clavis/pkg/core/i18n"
+	runtimecoord "github.com/yeisme/clavis/pkg/core/runtime"
 )
 
 // Clipboard media (image/file/video) plumbing for the UI layer (docs/design/media-preview.md §7).
@@ -305,7 +307,16 @@ func (c *AppController) pasteClipboardMediaAsync(m engine.ClipboardMedia, onWrit
 // pasteClipboardMediaAsyncWithOptions writes media to the clipboard and optionally keeps
 // the Capsule open after pasting (⌘↵ continuous multi-paste).
 func (c *AppController) pasteClipboardMediaAsyncWithOptions(m engine.ClipboardMedia, opts pasteOptions, onWritten func()) {
-	if err := writeClipboardMedia(m); err != nil {
+	writeFn := func() error {
+		return writeClipboardMedia(m)
+	}
+	var err error
+	if opts.ignoreSelf {
+		err = c.ignoreSelfClipboardWrite(writeFn)
+	} else {
+		err = writeFn()
+	}
+	if err != nil {
 		c.ShowToastOrHUD(err.Error())
 		return
 	}
@@ -338,14 +349,12 @@ func (c *AppController) ThumbBitmap(path string) *ui.Bitmap {
 	if path == "" {
 		return nil
 	}
+	if c.thumbLRU != nil {
+		if bmp, ok := c.thumbLRU.Get(path); ok {
+			return bmp
+		}
+	}
 	c.mu.Lock()
-	if c.thumbCache == nil {
-		c.thumbCache = map[string]*ui.Bitmap{}
-	}
-	if bmp, ok := c.thumbCache[path]; ok {
-		c.mu.Unlock()
-		return bmp
-	}
 	if c.thumbLoading == nil {
 		c.thumbLoading = map[string]bool{}
 	}
@@ -354,9 +363,19 @@ func (c *AppController) ThumbBitmap(path string) *ui.Bitmap {
 		return nil
 	}
 	c.thumbLoading[path] = true
+	wp := c.workPool
 	c.mu.Unlock()
 
-	go c.loadThumbBitmap(path)
+	if wp != nil {
+		c.startBackground(func() {
+			_, _, _ = wp.DoSingleflight(c.lifeCtx(), runtimecoord.LaneIO, "thumb:"+path, func(context.Context) (any, error) {
+				c.loadThumbBitmap(path)
+				return nil, nil
+			})
+		})
+		return nil
+	}
+	c.startBackground(func() { c.loadThumbBitmap(path) })
 	return nil
 }
 
@@ -374,12 +393,11 @@ func (c *AppController) loadThumbBitmap(path string) {
 			}
 		}
 	}
+	if c.thumbLRU != nil {
+		c.thumbLRU.Put(path, bmp, estimateBitmapBytes(bmp, 8192))
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.thumbCache) >= 128 {
-		clear(c.thumbCache)
-	}
-	c.thumbCache[path] = bmp // cache misses too: a bad path stays nil until restart
 	delete(c.thumbLoading, path)
 	if c.thumbRepaintPending {
 		return
@@ -389,10 +407,10 @@ func (c *AppController) loadThumbBitmap(path string) {
 }
 
 func (c *AppController) cachedThumbBitmap(path string) (*ui.Bitmap, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	bmp, ok := c.thumbCache[strings.TrimSpace(path)]
-	return bmp, ok
+	if c.thumbLRU == nil {
+		return nil, false
+	}
+	return c.thumbLRU.Get(strings.TrimSpace(path))
 }
 
 func (c *AppController) repaintAfterThumbBatch() {
@@ -423,13 +441,10 @@ func (c *AppController) OriginalBitmap(path string) *ui.Bitmap {
 }
 
 func (c *AppController) cachedOriginalBitmap(path string) (*ui.Bitmap, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.originalCache == nil {
-		c.originalCache = map[string]*ui.Bitmap{}
+	if c.originalLRU == nil {
+		return nil, false
 	}
-	bmp, ok := c.originalCache[path]
-	return bmp, ok
+	return c.originalLRU.Get(path)
 }
 
 func (c *AppController) decodeOriginalBitmap(path string) *ui.Bitmap {
@@ -445,15 +460,9 @@ func (c *AppController) decodeOriginalBitmap(path string) *ui.Bitmap {
 			}
 		}
 	}
-	c.mu.Lock()
-	if c.originalCache == nil {
-		c.originalCache = map[string]*ui.Bitmap{}
+	if c.originalLRU != nil {
+		c.originalLRU.Put(path, bmp, estimateBitmapBytes(bmp, max(4096, info.Size()*4)))
 	}
-	if len(c.originalCache) >= 32 {
-		clear(c.originalCache)
-	}
-	c.originalCache[path] = bmp
-	c.mu.Unlock()
 	return bmp
 }
 
@@ -510,10 +519,18 @@ func (c *AppController) loadOriginalBitmapAsync(path string) {
 		return
 	}
 	c.originalLoading[path] = true
+	wp := c.workPool
 	onRepaint := c.OnRepaint
 	c.mu.Unlock()
-	go func() {
-		c.decodeOriginalBitmap(path)
+	c.startBackground(func() {
+		if wp != nil {
+			_, _, _ = wp.DoSingleflight(c.lifeCtx(), runtimecoord.LaneIO, "orig:"+path, func(context.Context) (any, error) {
+				c.decodeOriginalBitmap(path)
+				return nil, nil
+			})
+		} else {
+			c.decodeOriginalBitmap(path)
+		}
 		c.mu.Lock()
 		delete(c.originalLoading, path)
 		onRepaint = c.OnRepaint
@@ -521,7 +538,7 @@ func (c *AppController) loadOriginalBitmapAsync(path string) {
 		if onRepaint != nil {
 			onRepaint()
 		}
-	}()
+	})
 }
 
 // clipboardMediaMetaRows renders "1920×1080 · 2.3 MB" / "Duration 0:42" lines for the preview.

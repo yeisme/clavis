@@ -895,7 +895,7 @@ func (a *desktopApp) start() {
 			sup.RegisterCompactionHook(daemon.NewSQLiteCompactionHook(sqliteStore.DB()))
 		}
 	}
-	sup.RegisterCompactionHook(daemon.NewCacheTrimHook(appProvider.InvalidateCache))
+	sup.RegisterCompactionHook(daemon.NewCacheTrimHook(appProvider.InvalidateCache, controller.ShrinkCaches))
 	if learningStore != nil {
 		sup.RegisterCompactionHook(func(hCtx context.Context) error {
 			a.mu.Lock()
@@ -1964,9 +1964,14 @@ func (a *desktopApp) refreshPermissionsAsync() {
 
 func (a *desktopApp) runClipboardPoller(ctx context.Context) {
 	pollTicker := time.NewTicker(clipPollInterval)
+	flushTicker := time.NewTicker(250 * time.Millisecond)
 	pruneTicker := time.NewTicker(clipPruneEvery)
 	defer pollTicker.Stop()
+	defer flushTicker.Stop()
 	defer pruneTicker.Stop()
+
+	throttle := clipboard.NewCaptureBurstThrottle(clipboard.CaptureBurstOptions{})
+	var lastThrottledSeq int64
 
 	for {
 		select {
@@ -1990,7 +1995,30 @@ func (a *desktopApp) runClipboardPoller(ctx context.Context) {
 			if err != nil || cand == nil {
 				continue
 			}
-			a.recordPolledClipboardCandidate(ctx, ctrl, br, store, ms, cfg, cand, observedSeq)
+			admitted, throttled := throttle.AllowOrCoalesce(time.Now(), *cand)
+			if throttled || admitted == nil {
+				lastThrottledSeq = observedSeq
+				continue
+			}
+			a.recordPolledClipboardCandidate(ctx, ctrl, br, store, ms, cfg, admitted, observedSeq)
+		case <-flushTicker.C:
+			pending := throttle.FlushPending(time.Now())
+			if pending == nil {
+				continue
+			}
+			a.mu.Lock()
+			ctrl := a.controller
+			br := a.hostBridge
+			store := a.clipStore
+			ms := a.mediaStore
+			a.mu.Unlock()
+			if ctrl == nil || br == nil || store == nil {
+				continue
+			}
+			cfg := ctrl.Config()
+			if cfg.Main.Clipboard.Enabled {
+				a.recordPolledClipboardCandidate(ctx, ctrl, br, store, ms, cfg, pending, lastThrottledSeq)
+			}
 		case <-pruneTicker.C:
 			a.mu.Lock()
 			ctrl := a.controller
@@ -2049,7 +2077,16 @@ func (a *desktopApp) recordPolledClipboardCandidate(
 			return false
 		}
 	}
-	if _, changed, recErr := store.Record(ctx, *cand); recErr == nil && changed {
+	writeStart := time.Now()
+	_, changed, recErr := store.Record(ctx, *cand)
+	a.mu.Lock()
+	tel := a.telemetry
+	a.mu.Unlock()
+	if tel != nil {
+		tel.Observe("clipboard_write", time.Since(writeStart))
+	}
+	if recErr == nil && changed {
+		ctrl.OnExternalClipboardCaptured(*cand)
 		a.syncFrecency(ctx)
 		return true
 	}

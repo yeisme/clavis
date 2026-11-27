@@ -847,6 +847,9 @@ func (a *AppController) renderOmniboxPreviewCard(
 		if content == "" {
 			content = item.Title
 		}
+		if resolved, _ := a.PreviewClipboardText(item.ClipboardID, content, item.ClipboardContentTruncated); resolved != "" {
+			content = resolved
+		}
 		clipRawMode = capsuleUI.rawPreview(a)
 		clipExpanded = capsuleUI.isPreviewExpanded(a, item.ID)
 		limit := previewInitialLineLimit
@@ -1152,7 +1155,7 @@ func (a *AppController) renderOmniboxPreviewBodyWithCache(
 		})
 
 	case engine.ItemInstalledApp:
-		if bmp := a.AppIconBitmap(item.AppPath); bmp != nil {
+		if bmp := a.AppIconBitmapAsync(item.AppPath); bmp != nil {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Image(c, bmp).Size(44, 44).Radius(radiusTile)
 			})

@@ -643,11 +643,12 @@ func buildSummaryPageResult(rows sqlite.Rows, limit int) ([]clipboard.ClipboardS
 	out := make([]clipboard.ClipboardSummary, 0, count)
 	for i := 0; i < count; i++ {
 		item, overflowPath, truncated := rowToItemWithOverflow(rows.Values[i])
+		previewTruncated := truncated != 0 || (!item.Media.IsMedia() && item.ByteSize > int64(len(item.Content)))
 		out = append(out, clipboard.ClipboardSummary{
 			ID:               item.ID,
 			Preview:          item.Content,
 			ContentHash:      item.ContentHash,
-			ContentTruncated: truncated != 0,
+			ContentTruncated: previewTruncated,
 			OverflowPath:     overflowPath,
 			SourceBundleID:   item.SourceBundleID,
 			SourceAppName:    item.SourceAppName,

@@ -242,15 +242,18 @@ type AppController struct {
 	OnConfigSaved            func()
 	OnWorkflowResult         func(workflowID string, result automation.ExecutionResult, err error)
 
-	// Decoded application icon bitmap cache
-	iconMu              sync.Mutex
-	appIconCache        map[string]*ui.Bitmap
-	thumbCache          map[string]*ui.Bitmap
-	thumbLoading        map[string]bool
-	thumbRepaintPending bool
-	thumbDecoder        func(string) *ui.Bitmap
-	originalCache       map[string]*ui.Bitmap
-	originalLoading     map[string]bool
+	// Decoded application icon & clipboard payload ByteLRU caches
+	iconMu                sync.Mutex
+	appIconLRU            *ByteLRU[string, *ui.Bitmap]
+	appIconLoading        map[string]bool
+	appIconRepaintPending bool
+	thumbLRU              *ByteLRU[string, *ui.Bitmap]
+	thumbLoading          map[string]bool
+	thumbRepaintPending   bool
+	thumbDecoder          func(string) *ui.Bitmap
+	originalLRU           *ByteLRU[string, *ui.Bitmap]
+	originalLoading       map[string]bool
+	clipBodyLRU           *ByteLRU[string, string]
 	// originalTimer coalesces original-image decoding while the pointer sweeps
 	// across rows: only the item it settles on is decoded.
 	originalTimer *time.Timer
@@ -333,12 +336,23 @@ type AppController struct {
 	clipPendingDelete    clipboardPendingDelete
 	clipDeleteUndoWindow time.Duration
 
-	// Generation-based incremental clipboard mirror sync state
+	// Generation-based incremental clipboard mirror & keyset cursor pagination state
 	clipSyncMu       sync.Mutex
 	clipSynced       bool
 	clipSyncedHasGen bool
 	clipSyncedGen    uint64
 	clipSyncedLimit  int
+	clipNextCursor   *clipboard.ClipboardCursor
+	clipHasMore      bool
+	clipLoadingMore  bool
+
+	// Multi-select batch actions & inline diff state
+	clipBatchMu sync.Mutex
+	clipBatch   clipBatchState
+
+	// Sequential Paste Stack queue
+	pasteStackMu sync.Mutex
+	pasteStack   pasteStackState
 
 	// Debounced async clipboard search state
 	clipBaseCtx        context.Context
@@ -510,11 +524,14 @@ func NewAppController(opts Options) *AppController {
 		OnWorkflowResult:         opts.OnWorkflowResult,
 		AuditLog:                 opts.AuditLog,
 		MCPManager:               opts.MCPManager,
-		appIconCache:             make(map[string]*ui.Bitmap),
-		thumbCache:               make(map[string]*ui.Bitmap),
+		appIconLRU:               NewByteLRU[string, *ui.Bitmap](defaultAppIconCacheMaxBytes),
+		appIconLoading:           make(map[string]bool),
+		thumbLRU:                 NewByteLRU[string, *ui.Bitmap](defaultThumbCacheMaxBytes),
 		thumbLoading:             make(map[string]bool),
-		originalCache:            make(map[string]*ui.Bitmap),
+		originalLRU:              NewByteLRU[string, *ui.Bitmap](defaultOriginalCacheMaxBytes),
 		originalLoading:          make(map[string]bool),
+		clipBodyLRU:              NewByteLRU[string, string](defaultClipBodyCacheMaxBytes),
+		pasteStack:               pasteStackState{fifo: true},
 		clipDone:                 make(chan struct{}),
 		clipBaseCtx:              clipBaseCtx,
 		clipBaseCancel:           clipBaseCancel,
@@ -671,14 +688,16 @@ func (c *AppController) Close() {
 	}
 	c.originalGen++
 	c.originalPath = ""
-	clear(c.thumbCache)
+	c.thumbLRU.Clear()
 	clear(c.thumbLoading)
-	clear(c.originalCache)
+	c.originalLRU.Clear()
 	clear(c.originalLoading)
+	c.clipBodyLRU.Clear()
 	c.mu.Unlock()
 
 	c.iconMu.Lock()
-	clear(c.appIconCache)
+	c.appIconLRU.Clear()
+	clear(c.appIconLoading)
 	c.iconMu.Unlock()
 
 	c.closeSubStates()
@@ -844,6 +863,26 @@ func (c *AppController) ensureInstalledAppsSyncedLocked() {
 	}
 }
 
+const (
+	defaultAppIconCacheMaxBytes  = 8 << 20
+	defaultThumbCacheMaxBytes    = 16 << 20
+	defaultOriginalCacheMaxBytes = 32 << 20
+	defaultClipBodyCacheMaxBytes = 4 << 20
+)
+
+func estimateBitmapBytes(bmp *ui.Bitmap, fallback int64) int64 {
+	if bmp != nil {
+		w, h := bmp.Size()
+		if w > 0 && h > 0 {
+			return int64(w) * int64(h) * 4
+		}
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return 1024
+}
+
 // AppIconBitmap decodes and caches the 48px PNG application icon for appPath via AppProvider.
 func (c *AppController) AppIconBitmap(appPath string) *ui.Bitmap {
 	trimmed := strings.TrimSpace(appPath)
@@ -851,12 +890,11 @@ func (c *AppController) AppIconBitmap(appPath string) *ui.Bitmap {
 		return nil
 	}
 
-	c.iconMu.Lock()
-	if bmp, ok := c.appIconCache[trimmed]; ok {
-		c.iconMu.Unlock()
-		return bmp
+	if c.appIconLRU != nil {
+		if bmp, ok := c.appIconLRU.Get(trimmed); ok {
+			return bmp
+		}
 	}
-	c.iconMu.Unlock()
 
 	c.mu.Lock()
 	prov := c.AppProvider
@@ -874,17 +912,124 @@ func (c *AppController) AppIconBitmap(appPath string) *ui.Bitmap {
 		return nil
 	}
 
+	if c.appIconLRU != nil {
+		c.appIconLRU.Put(trimmed, bmp, estimateBitmapBytes(bmp, 48*48*4))
+	}
+	return bmp
+}
+
+// AppIconBitmapAsync returns a cached app icon immediately on hit or schedules
+// off-UI singleflight decoding and coalesced repaint on miss.
+func (c *AppController) AppIconBitmapAsync(appPath string) *ui.Bitmap {
+	trimmed := strings.TrimSpace(appPath)
+	if c == nil || trimmed == "" {
+		return nil
+	}
+	if c.appIconLRU != nil {
+		if bmp, ok := c.appIconLRU.Get(trimmed); ok {
+			return bmp
+		}
+	}
+
+	c.mu.Lock()
+	prov := c.AppProvider
+	wp := c.workPool
+	closed := c.closed
+	c.mu.Unlock()
+	if prov == nil || closed {
+		return nil
+	}
+
 	c.iconMu.Lock()
-	if c.appIconCache == nil {
-		c.appIconCache = make(map[string]*ui.Bitmap)
+	if c.appIconLoading == nil {
+		c.appIconLoading = make(map[string]bool)
 	}
-	if len(c.appIconCache) >= 256 {
-		clear(c.appIconCache)
+	if c.appIconLoading[trimmed] {
+		c.iconMu.Unlock()
+		return nil
 	}
-	c.appIconCache[trimmed] = bmp
+	c.appIconLoading[trimmed] = true
 	c.iconMu.Unlock()
 
-	return bmp
+	runDecode := func() {
+		defer func() {
+			c.iconMu.Lock()
+			delete(c.appIconLoading, trimmed)
+			pending := c.appIconRepaintPending
+			if !pending {
+				c.appIconRepaintPending = true
+			}
+			c.iconMu.Unlock()
+			if !pending {
+				c.repaintAfterAppIconBatch()
+			}
+		}()
+		decodeFn := func() (*ui.Bitmap, error) {
+			pngBytes, err := prov.IconPNG(trimmed, 48)
+			if err != nil || len(pngBytes) == 0 {
+				return nil, err
+			}
+			return ui.DecodeBitmap(pngBytes)
+		}
+		var bmp *ui.Bitmap
+		if wp != nil {
+			val, _, err := wp.DoSingleflight(c.lifeCtx(), runtimecoord.LaneIO, "appicon:"+trimmed, func(context.Context) (any, error) {
+				return decodeFn()
+			})
+			if err == nil {
+				bmp, _ = val.(*ui.Bitmap)
+			}
+		} else {
+			bmp, _ = decodeFn()
+		}
+		if c.appIconLRU != nil {
+			c.appIconLRU.Put(trimmed, bmp, estimateBitmapBytes(bmp, 48*48*4))
+		}
+	}
+
+	c.startBackground(runDecode)
+	return nil
+}
+
+func (c *AppController) repaintAfterAppIconBatch() {
+	time.AfterFunc(16*time.Millisecond, func() {
+		c.iconMu.Lock()
+		c.appIconRepaintPending = false
+		c.iconMu.Unlock()
+		c.triggerRepaint()
+	})
+}
+
+// ShrinkCaches halves ByteLRU memory budgets cleanly during idle/memory compaction.
+func (c *AppController) ShrinkCaches() {
+	if c == nil {
+		return
+	}
+	if c.appIconLRU != nil {
+		c.appIconLRU.ShrinkTo(defaultAppIconCacheMaxBytes / 2)
+	}
+	if c.thumbLRU != nil {
+		c.thumbLRU.ShrinkTo(defaultThumbCacheMaxBytes / 2)
+	}
+	if c.originalLRU != nil {
+		c.originalLRU.ShrinkTo(defaultOriginalCacheMaxBytes / 2)
+	}
+	if c.clipBodyLRU != nil {
+		c.clipBodyLRU.ShrinkTo(defaultClipBodyCacheMaxBytes / 2)
+	}
+}
+
+// CacheStats returns byte-occupancy snapshots across all 4 bounded LRU caches.
+func (c *AppController) CacheStats() map[string]ByteLRUStats {
+	if c == nil {
+		return nil
+	}
+	return map[string]ByteLRUStats{
+		"app_icon":  c.appIconLRU.Stats(),
+		"thumb":     c.thumbLRU.Stats(),
+		"original":  c.originalLRU.Stats(),
+		"clip_body": c.clipBodyLRU.Stats(),
+	}
 }
 
 // hoverSelect moves the selection to the row under the pointer. Hovering only
@@ -1342,7 +1487,7 @@ func (c *AppController) executeEffect(eff engine.Effect, state engine.State) {
 
 	case engine.EffectPasteClipboardItem:
 		itemID := eff.ClipboardID
-		pOpts := pasteOptions{keepOpen: eff.KeepOpen}
+		pOpts := pasteOptions{keepOpen: eff.KeepOpen, ignoreSelf: eff.TransformID != ""}
 		if eff.ClipboardMedia != nil && eff.ClipboardMedia.IsMedia() {
 			c.pasteClipboardMediaAsyncWithOptions(*eff.ClipboardMedia, pOpts, func() {
 				if itemID != "" {
@@ -1350,14 +1495,47 @@ func (c *AppController) executeEffect(eff engine.Effect, state engine.State) {
 				}
 			})
 		} else {
-			c.pasteClipboardTextAsyncWithOptions(eff.ClipboardContent, pOpts, func() {
+			content := c.ResolveClipboardContent(c.lifeCtx(), itemID, eff.ClipboardContent)
+			if eff.PlainText && eff.TransformID == "" {
+				content = engine.NormalizePlainTextForPaste(content)
+			}
+			if eff.TransformID != "" {
+				transformed, err := clipboard.ApplyTransform(clipboard.TransformID(eff.TransformID), content)
+				if err != nil {
+					c.ShowToastOrHUD(err.Error())
+					return
+				}
+				content = transformed
+			}
+			c.pasteClipboardTextAsyncWithOptions(content, pOpts, func() {
 				if itemID != "" {
 					c.recordItemUse("clipboard:" + itemID)
 				}
 			})
 		}
 
+	case engine.EffectAddToPasteStack:
+		entry := engine.OmniboxClipboardEntry{
+			ID:      eff.ClipboardID,
+			Content: eff.ClipboardContent,
+		}
+		if eff.ClipboardMedia != nil {
+			entry.Media = *eff.ClipboardMedia
+		}
+		if eff.ClipboardID != "" && !entry.Media.IsMedia() {
+			entry.Content = c.ResolveClipboardContent(c.lifeCtx(), eff.ClipboardID, eff.ClipboardContent)
+		}
+		if c.PushClipboardEntryToPasteStack(entry) {
+			c.ShowToastOrHUD(i18n.T("clipboard.stack.added"))
+		}
+
 	case engine.EffectCopyText:
+		textToCopy := eff.Text
+		if eff.ClipboardID != "" && !eff.Sensitive && (eff.ClipboardMedia == nil || !eff.ClipboardMedia.IsMedia()) && textToCopy != "" {
+			if full := c.ResolveClipboardContent(c.lifeCtx(), eff.ClipboardID, textToCopy); full != "" && strings.HasPrefix(full, strings.TrimSuffix(textToCopy, "…")) && len(full) > len(textToCopy) {
+				textToCopy = full
+			}
+		}
 		if eff.Sensitive {
 			label := strings.TrimSpace(eff.SecretLabel)
 			if label == "" {
@@ -1384,7 +1562,7 @@ func (c *AppController) executeEffect(eff engine.Effect, state engine.State) {
 				c.ShowToastOrHUD(err.Error())
 				return
 			}
-		} else if err := c.writeClipboardText(eff.Text); err != nil {
+		} else if err := c.writeClipboardText(textToCopy); err != nil {
 			c.ShowToastOrHUD(err.Error())
 			return
 		}

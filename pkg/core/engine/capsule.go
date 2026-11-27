@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/yeisme/clavis/pkg/core/clipboard"
 	"github.com/yeisme/clavis/pkg/core/config"
 	"github.com/yeisme/clavis/pkg/core/i18n"
 )
@@ -59,9 +60,11 @@ type OmniboxClipboardEntry struct {
 	IsPinned       bool   `json:"isPinned"`
 	// CopiedAt is when the entry was last copied (a re-copy moves it up and
 	// refreshes it); the UI shows it as a relative time. Zero when unknown.
-	CopiedAt      time.Time `json:"copiedAt,omitzero"`
-	FirstCopiedAt time.Time `json:"firstCopiedAt,omitzero"`
-	CopyCount     int       `json:"copyCount,omitempty"`
+	CopiedAt         time.Time `json:"copiedAt,omitzero"`
+	FirstCopiedAt    time.Time `json:"firstCopiedAt,omitzero"`
+	CopyCount        int       `json:"copyCount,omitempty"`
+	ContentTruncated bool      `json:"contentTruncated,omitempty"`
+	ContentBytes     int64     `json:"contentBytes,omitempty"`
 	// Media is set for image/file/video entries (empty Kind = text).
 	Media   ClipboardMedia        `json:"media,omitzero"`
 	Preview ClipboardEntryPreview `json:"preview,omitzero"`
@@ -177,11 +180,13 @@ type OmniboxItem struct {
 	// ClipboardSourceApp and ClipboardCopiedAt feed the clipboard row's
 	// "source · time" line; Subtitle keeps its "Clipboard" fallback for
 	// screen readers and other consumers.
-	ClipboardSourceBundleID string    `json:"clipboardSourceBundleId,omitempty"`
-	ClipboardSourceApp      string    `json:"clipboardSourceApp,omitempty"`
-	ClipboardCopiedAt       time.Time `json:"clipboardCopiedAt,omitzero"`
-	ClipboardFirstCopiedAt  time.Time `json:"clipboardFirstCopiedAt,omitzero"`
-	ClipboardCopyCount      int       `json:"clipboardCopyCount,omitempty"`
+	ClipboardSourceBundleID   string    `json:"clipboardSourceBundleId,omitempty"`
+	ClipboardSourceApp        string    `json:"clipboardSourceApp,omitempty"`
+	ClipboardCopiedAt         time.Time `json:"clipboardCopiedAt,omitzero"`
+	ClipboardFirstCopiedAt    time.Time `json:"clipboardFirstCopiedAt,omitzero"`
+	ClipboardCopyCount        int       `json:"clipboardCopyCount,omitempty"`
+	ClipboardContentTruncated bool      `json:"clipboardContentTruncated,omitempty"`
+	ClipboardContentBytes     int64     `json:"clipboardContentBytes,omitempty"`
 }
 
 // CapsulePhase identifies the current Capsule UI phase.
@@ -242,6 +247,7 @@ const (
 	EventOpenOmnibox               EventType = "open_omnibox"
 	EventUpdateContext             EventType = "update_context"
 	EventSetClipboardEntries       EventType = "set_clipboard_entries"
+	EventAppendClipboardEntries    EventType = "append_clipboard_entries"
 	EventSetClipboardSearchResults EventType = "set_clipboard_search_results"
 	EventSetInstalledApps          EventType = "set_installed_apps"
 	EventSetFrecencyScores         EventType = "set_frecency_scores"
@@ -332,6 +338,7 @@ const (
 	EffectOpenInTerminal         EffectType = "open_in_terminal"
 	EffectBlockClipboardApp      EffectType = "block_clipboard_app"
 	EffectSaveClipboardAsSnippet EffectType = "save_clipboard_as_snippet"
+	EffectAddToPasteStack        EffectType = "add_to_paste_stack"
 )
 
 // Effect describes a side effect that the host/coordinator should perform.
@@ -351,6 +358,7 @@ type Effect struct {
 	ClipboardID         string                 `json:"clipboardId,omitempty"`
 	ClipboardContent    string                 `json:"clipboardContent,omitempty"`
 	ClipboardMedia      *ClipboardMedia        `json:"clipboardMedia,omitempty"`
+	TransformID         string                 `json:"transformId,omitempty"`
 	IsPinned            bool                   `json:"isPinned,omitempty"`
 	PlainText           bool                   `json:"plainText,omitempty"`
 	KeepOpen            bool                   `json:"keepOpen,omitempty"`
@@ -514,6 +522,44 @@ func Reduce(state State, event Event, cfg config.ClavisConfig) (State, []Effect)
 		if next.Phase == PhaseOmnibox && next.OmniboxTab == config.TabClipboard {
 			if next.ClipboardSearchExternal && strings.TrimSpace(next.OmniboxQuery) != "" {
 				return next, nil
+			}
+			items := buildOmniboxItems(config.TabClipboard, next.OmniboxQuery, next, cfg)
+			next.OmniboxItems = items
+			next.SelectedIndex = preserveClipboardSelectionIndex(items, previousSelectedID, next.SelectedIndex)
+		}
+		return next, nil
+
+	case EventAppendClipboardEntries:
+		if len(event.ClipboardEntries) == 0 {
+			return next, nil
+		}
+		seen := make(map[string]bool, len(next.ClipboardEntries))
+		entries := make([]OmniboxClipboardEntry, len(next.ClipboardEntries), len(next.ClipboardEntries)+len(event.ClipboardEntries))
+		copy(entries, next.ClipboardEntries)
+		for _, e := range entries {
+			if e.ID != "" {
+				seen[e.ID] = true
+			}
+		}
+		added := false
+		for _, e := range event.ClipboardEntries {
+			if e.ID != "" && seen[e.ID] {
+				continue
+			}
+			if e.ID != "" {
+				seen[e.ID] = true
+			}
+			entries = append(entries, e)
+			added = true
+		}
+		if !added {
+			return next, nil
+		}
+		next.ClipboardEntries = entries
+		if next.Phase == PhaseOmnibox && next.OmniboxTab == config.TabClipboard && strings.TrimSpace(next.OmniboxQuery) == "" {
+			var previousSelectedID string
+			if next.SelectedIndex >= 0 && next.SelectedIndex < len(next.OmniboxItems) {
+				previousSelectedID = next.OmniboxItems[next.SelectedIndex].ID
 			}
 			items := buildOmniboxItems(config.TabClipboard, next.OmniboxQuery, next, cfg)
 			next.OmniboxItems = items
@@ -1271,7 +1317,14 @@ func AvailableItemActionsWithConfig(item OmniboxItem, cfg config.ClavisConfig) [
 				OmniboxActionSpec{ID: "save_snippet", Label: i18n.T("engine.action.save_snippet")},
 				OmniboxActionSpec{ID: "copy_md", Label: copyMatrixLabel("复制 Markdown", "Copy Markdown")},
 				OmniboxActionSpec{ID: "translate", Label: copyMatrixLabel("AI 双语翻译", "Translate")},
+				OmniboxActionSpec{ID: "add_to_paste_stack", Label: copyMatrixLabel("加入粘贴栈", "Add to Paste Stack")},
 			)
+			for _, tr := range clipboard.ApplicableTransforms(item.ClipboardContent) {
+				specs = append(specs, transformActionSpec(tr))
+			}
+		}
+		if isMedia {
+			specs = append(specs, OmniboxActionSpec{ID: "add_to_paste_stack", Label: copyMatrixLabel("加入粘贴栈", "Add to Paste Stack")})
 		}
 		appLabel := strings.TrimSpace(item.ClipboardSourceApp)
 		if appLabel != "" || strings.TrimSpace(item.ClipboardSourceBundleID) != "" {
@@ -1543,6 +1596,16 @@ func executeOmniboxItemWithAction(item OmniboxItem, actionID string, next State,
 			return next, []Effect{
 				{Type: EffectSaveClipboardAsSnippet, Text: txt, ClipboardID: item.ClipboardID},
 				{Type: EffectClose},
+			}
+		}
+		if actID == "add_to_paste_stack" {
+			return next, []Effect{
+				{Type: EffectAddToPasteStack, ClipboardID: item.ClipboardID, ClipboardContent: item.ClipboardContent, ClipboardMedia: item.ClipboardMedia},
+			}
+		}
+		if trID, ok := parseTransformActionID(actID); ok {
+			return next, []Effect{
+				{Type: EffectPasteClipboardItem, ClipboardID: item.ClipboardID, ClipboardContent: item.ClipboardContent, ClipboardMedia: item.ClipboardMedia, TransformID: string(trID)},
 			}
 		}
 		if actID == "block_app" && (strings.TrimSpace(item.ClipboardSourceBundleID) != "" || strings.TrimSpace(item.ClipboardSourceApp) != "") {
@@ -2014,21 +2077,23 @@ func makeClipboardOmniboxItems(entries []OmniboxClipboardEntry) []OmniboxItem {
 			kws = append(kws, entry.SourceAppName)
 		}
 		candidates = append(candidates, OmniboxItem{
-			ID:                      "clipboard:" + entry.ID,
-			Title:                   firstLine,
-			Subtitle:                sub,
-			KeyHint:                 keyHint,
-			Icon:                    icon,
-			Keywords:                kws,
-			Kind:                    ItemClipboardEntry,
-			ClipboardID:             entry.ID,
-			ClipboardContent:        entry.Content,
-			ClipboardMedia:          clipboardMediaPtr(entry.Media),
-			ClipboardSourceBundleID: entry.SourceBundleID,
-			ClipboardSourceApp:      entry.SourceAppName,
-			ClipboardCopiedAt:       entry.CopiedAt,
-			ClipboardFirstCopiedAt:  entry.FirstCopiedAt,
-			ClipboardCopyCount:      entry.CopyCount,
+			ID:                        "clipboard:" + entry.ID,
+			Title:                     firstLine,
+			Subtitle:                  sub,
+			KeyHint:                   keyHint,
+			Icon:                      icon,
+			Keywords:                  kws,
+			Kind:                      ItemClipboardEntry,
+			ClipboardID:               entry.ID,
+			ClipboardContent:          entry.Content,
+			ClipboardMedia:            clipboardMediaPtr(entry.Media),
+			ClipboardSourceBundleID:   entry.SourceBundleID,
+			ClipboardSourceApp:        entry.SourceAppName,
+			ClipboardCopiedAt:         entry.CopiedAt,
+			ClipboardFirstCopiedAt:    entry.FirstCopiedAt,
+			ClipboardCopyCount:        entry.CopyCount,
+			ClipboardContentTruncated: entry.ContentTruncated,
+			ClipboardContentBytes:     entry.ContentBytes,
 		})
 		if entry.Media.IsMedia() {
 			candidates[len(candidates)-1].Icon = clipboardMediaIcon(entry.Media)
@@ -2038,6 +2103,48 @@ func makeClipboardOmniboxItems(entries []OmniboxClipboardEntry) []OmniboxItem {
 		}
 	}
 	return candidates
+}
+
+func transformActionSpec(tr clipboard.TransformID) OmniboxActionSpec {
+	switch tr {
+	case clipboard.TransformStripTrackingURL:
+		return OmniboxActionSpec{ID: "transform_strip_url", Label: copyMatrixLabel("清理 URL 追踪参数后粘贴", "Strip URL Trackers & Paste")}
+	case clipboard.TransformMarkdownLink:
+		return OmniboxActionSpec{ID: "transform_md_link", Label: copyMatrixLabel("转为 Markdown 链接粘贴", "Paste as Markdown Link")}
+	case clipboard.TransformJSONPretty:
+		return OmniboxActionSpec{ID: "transform_json_pretty", Label: copyMatrixLabel("格式化 JSON 后粘贴", "Pretty JSON & Paste")}
+	case clipboard.TransformJSONMinify:
+		return OmniboxActionSpec{ID: "transform_json_minify", Label: copyMatrixLabel("压缩 JSON 后粘贴", "Minify JSON & Paste")}
+	case clipboard.TransformStripANSI:
+		return OmniboxActionSpec{ID: "transform_strip_ansi", Label: copyMatrixLabel("去除 ANSI 转义符粘贴", "Strip ANSI & Paste")}
+	case clipboard.TransformDedent:
+		return OmniboxActionSpec{ID: "transform_dedent", Label: copyMatrixLabel("去除公共缩进后粘贴", "Dedent & Paste")}
+	case clipboard.TransformSingleLineJoin:
+		return OmniboxActionSpec{ID: "transform_single_line", Label: copyMatrixLabel("合并为单行后粘贴", "Join Single Line & Paste")}
+	default:
+		return OmniboxActionSpec{ID: "transform_" + string(tr), Label: string(tr)}
+	}
+}
+
+func parseTransformActionID(actID string) (clipboard.TransformID, bool) {
+	switch actID {
+	case "transform_strip_url":
+		return clipboard.TransformStripTrackingURL, true
+	case "transform_md_link":
+		return clipboard.TransformMarkdownLink, true
+	case "transform_json_pretty":
+		return clipboard.TransformJSONPretty, true
+	case "transform_json_minify":
+		return clipboard.TransformJSONMinify, true
+	case "transform_strip_ansi":
+		return clipboard.TransformStripANSI, true
+	case "transform_dedent":
+		return clipboard.TransformDedent, true
+	case "transform_single_line":
+		return clipboard.TransformSingleLineJoin, true
+	default:
+		return "", false
+	}
 }
 
 func clipboardMediaPtr(m ClipboardMedia) *ClipboardMedia {

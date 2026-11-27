@@ -1153,6 +1153,9 @@ func (a *AppController) renderOmniboxView(
 					previousRow := selectedIdx
 					frameNow := clipboardClock().In(time.Local)
 					list := stageRowList(c, &a.uiState.listState, plan, len(items), selectedIdx, func(i int) ui.Element {
+						if state.OmniboxTab == config.TabClipboard && strings.TrimSpace(state.OmniboxQuery) == "" && a.HasMoreClipboardPages() && len(items) > 0 && i >= len(items)-8 {
+							a.LoadNextClipboardPage()
+						}
 						item := items[i]
 						isSelected := i == selectedIdx
 						var clipMeta cachedClipboardRowMeta
@@ -1222,6 +1225,11 @@ func (a *AppController) renderOmniboxView(
 							}
 
 							row.Children(func() {
+								if hasClipMeta && a.IsClipboardBatchSelected(item.ClipboardID) {
+									ui.Box(c).Size(16, 16).Radius(radiusChip).Background(theme.Accent).Center().Shrink(0).Children(func() {
+										renderSemanticIcon(c, "checkmark", 10, ui.RGB(255, 255, 255))
+									})
+								}
 								if state.OmniboxTab == config.TabAgent {
 									sessions, _ := a.cachedAgentData()
 									renderAgentRowLeading(c, theme, item, sessions)
@@ -1433,8 +1441,17 @@ func (a *AppController) renderOmniboxView(
 			}
 		}
 
+		a.renderClipboardBatchDiffOverlay(c, theme)
+		a.renderPasteStackBar(c, theme)
+
 		ui.Divider(c)
 		ui.Row(c).FillWidth().Gap(space12).AlignItems(ui.Center).Children(func() {
+			if state.OmniboxTab == config.TabClipboard {
+				if batchIDs := a.ClipboardBatchSelection(); len(batchIDs) > 0 {
+					a.renderClipboardBatchFooter(c, theme, batchIDs)
+					return
+				}
+			}
 			if a.clipboardClearConfirm() && state.OmniboxTab == config.TabClipboard {
 				unpinnedCount, pinnedCount := 0, 0
 				for _, entry := range state.ClipboardEntries {
@@ -1806,7 +1823,7 @@ func (a *AppController) renderOmniboxRowLeadingIcon(c *ui.Context, theme *ui.The
 		slot(func() { iconTile(c, theme, icon, false) })
 
 	case engine.ItemInstalledApp:
-		if bmp := a.AppIconBitmap(item.AppPath); bmp != nil {
+		if bmp := a.AppIconBitmapAsync(item.AppPath); bmp != nil {
 			slot(func() { ui.Image(c, bmp).Size(24, 24).Radius(radiusChip) })
 			return
 		}
@@ -1993,6 +2010,23 @@ func (a *AppController) handleOmniboxKey(key ui.Key, mods ui.Modifiers, state en
 	if state.OmniboxTab == config.TabClipboard && isPrimaryMod(mods) && key == ui.KeyZ && a.HasPendingClipboardDelete() {
 		return a.UndoSoftDeleteClipboardItem()
 	}
+	if state.OmniboxTab == config.TabClipboard {
+		if mods == 0 && key == ui.KeySpace && strings.TrimSpace(state.OmniboxQuery) == "" && !a.uiState.isComposing &&
+			hasSelected && selected.Kind == engine.ItemClipboardEntry {
+			a.ToggleClipboardBatchSelect(selected.ClipboardID)
+			return true
+		}
+		if mods == ui.Shift && (key == ui.KeyDown || key == ui.KeyUp) &&
+			hasSelected && selected.Kind == engine.ItemClipboardEntry {
+			a.ToggleClipboardBatchSelect(selected.ClipboardID)
+			if key == ui.KeyDown {
+				a.Dispatch(engine.Event{Type: engine.EventSelectNext})
+			} else {
+				a.Dispatch(engine.Event{Type: engine.EventSelectPrevious})
+			}
+			return true
+		}
+	}
 	if state.OmniboxTab == config.TabClipboard &&
 		(mods == (primaryMod()|ui.Alt|ui.Shift) || mods == (ui.Cmd|ui.Alt|ui.Shift) || mods == (ui.Ctrl|ui.Alt|ui.Shift)) &&
 		(key == ui.KeyBackspace || key == ui.KeyDelete) {
@@ -2140,6 +2174,16 @@ func (a *AppController) handleOmniboxKey(key ui.Key, mods ui.Modifiers, state en
 		a.Dispatch(engine.Event{Type: engine.EventConfirmSelection})
 		return true
 	case key == ui.KeyEscape && mods == 0:
+		if state.OmniboxTab == config.TabClipboard {
+			if a.batchDiffState().active {
+				a.CloseBatchDiff()
+				return true
+			}
+			if len(a.ClipboardBatchSelection()) > 0 {
+				a.ClearClipboardBatchSelection()
+				return true
+			}
+		}
 		a.Dispatch(engine.Event{Type: engine.EventEscape})
 		return true
 	}
