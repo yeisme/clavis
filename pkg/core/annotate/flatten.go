@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	"image/png"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -22,6 +23,9 @@ func Flatten(doc *Document) ([]byte, *image.RGBA, error) {
 		return nil, nil, fmt.Errorf("annotate: empty document")
 	}
 	shapes, _, _, _ := doc.Snapshot()
+	cropRect := doc.Crop()
+	beautifyOpts := doc.BeautifyOptionsCopy()
+
 	bounds := doc.Base.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -31,10 +35,18 @@ func Flatten(doc *Document) ([]byte, *image.RGBA, error) {
 		switch s.Tool {
 		case ToolMosaic:
 			applyMosaicRect(dst, s.P1, s.P2, s.MosaicBlock)
+		case ToolBlur:
+			applyBoxBlurRect(dst, s.P1, s.P2, s.BlurRadius)
+		case ToolHighlighter:
+			drawStrokePointsOrSegment(dst, s, true)
+		case ToolPen:
+			drawStrokePointsOrSegment(dst, s, false)
 		case ToolRect:
 			drawRectOutline(dst, s.P1, s.P2, s.StrokeWidth, s.Color)
 		case ToolArrow:
 			drawArrow(dst, s.P1, s.P2, s.StrokeWidth, s.Color)
+		case ToolStep:
+			drawStepBadge(dst, s.P1, s.StepNumber, s.StrokeWidth, s.Color)
 		case ToolText:
 			if TextRenderer != nil {
 				TextRenderer(dst, s.P1, s.Text, s.FontSize, s.Color)
@@ -42,6 +54,18 @@ func Flatten(doc *Document) ([]byte, *image.RGBA, error) {
 				drawTextBitmap(dst, s.P1, s.Text, s.FontSize, s.Color)
 			}
 		}
+	}
+
+	if cropRect != nil {
+		inter := cropRect.Intersect(dst.Bounds())
+		if inter.Dx() > 0 && inter.Dy() > 0 {
+			cropped := image.NewRGBA(image.Rect(0, 0, inter.Dx(), inter.Dy()))
+			draw.Draw(cropped, cropped.Bounds(), dst, inter.Min, draw.Src)
+			dst = cropped
+		}
+	}
+	if beautifyOpts != nil {
+		dst = ApplyBeautify(dst, *beautifyOpts)
 	}
 
 	var buf bytes.Buffer
@@ -309,6 +333,128 @@ func drawTextBitmap(dst *image.RGBA, pos Point, txt string, fontSize float64, c 
 					}
 				}
 			}
+		}
+	}
+}
+
+func drawStrokePointsOrSegment(dst *image.RGBA, s Shape, highlighter bool) {
+	col := s.Color
+	width := s.StrokeWidth
+	if highlighter {
+		if col.A > 120 || col.A == 0 {
+			col.A = 96
+		}
+		if width < 12 {
+			width = 18
+		}
+	}
+	pts := s.Points
+	if len(pts) < 2 {
+		drawThickLine(dst, s.P1.X, s.P1.Y, s.P2.X, s.P2.Y, width, col)
+		return
+	}
+	for i := 1; i < len(pts); i++ {
+		drawThickLine(dst, pts[i-1].X, pts[i-1].Y, pts[i].X, pts[i].Y, width, col)
+	}
+}
+
+func drawStepBadge(dst *image.RGBA, center Point, num int, strokeW float64, col ColorRGBA) {
+	if num <= 0 {
+		num = 1
+	}
+	radius := math.Max(14, strokeW*4)
+	solid := ColorRGBA{R: col.R, G: col.G, B: col.B, A: 255}
+	white := ColorRGBA{R: 255, G: 255, B: 255, A: 255}
+	drawDisc(dst, center.X, center.Y, radius+2, white)
+	drawDisc(dst, center.X, center.Y, radius, solid)
+
+	label := strconv.Itoa(num)
+	fontSize := radius * 1.15
+	// Use bitmap text renderer centered inside badge so step badges never need external fonts.
+	scale := max(1, int(math.Round(fontSize/9)))
+	textW := len(label) * 6 * scale
+	textH := 7 * scale
+	pos := Point{
+		X: center.X - float64(textW)/2,
+		Y: center.Y - float64(textH)/2,
+	}
+	drawTextBitmap(dst, pos, label, fontSize, white)
+}
+
+func applyBoxBlurRect(dst *image.RGBA, p1, p2 Point, radius int) {
+	b := dst.Bounds()
+	x0, y0, x1, y1 := clampBounds(p1, p2, b.Dx(), b.Dy())
+	if x1 <= x0 || y1 <= y0 {
+		return
+	}
+	if radius < 2 {
+		radius = 8
+	}
+	if radius > 32 {
+		radius = 32
+	}
+	rw, rh := x1-x0, y1-y0
+	bufA := make([]uint8, rw*rh*4)
+	bufB := make([]uint8, rw*rh*4)
+	for y := 0; y < rh; y++ {
+		for x := 0; x < rw; x++ {
+			off := dst.PixOffset(x0+x, y0+y)
+			boff := (y*rw + x) * 4
+			copy(bufA[boff:boff+4], dst.Pix[off:off+4])
+		}
+	}
+
+	// 3-pass separable box blur approximating smooth Gaussian blur.
+	for pass := 0; pass < 3; pass++ {
+		// Horizontal pass: bufA -> bufB.
+		for y := 0; y < rh; y++ {
+			for x := 0; x < rw; x++ {
+				var sr, sg, sb, sa, cnt int
+				kx0 := max(0, x-radius)
+				kx1 := min(rw-1, x+radius)
+				for kx := kx0; kx <= kx1; kx++ {
+					off := (y*rw + kx) * 4
+					sr += int(bufA[off+0])
+					sg += int(bufA[off+1])
+					sb += int(bufA[off+2])
+					sa += int(bufA[off+3])
+					cnt++
+				}
+				doff := (y*rw + x) * 4
+				bufB[doff+0] = uint8(sr / cnt)
+				bufB[doff+1] = uint8(sg / cnt)
+				bufB[doff+2] = uint8(sb / cnt)
+				bufB[doff+3] = uint8(sa / cnt)
+			}
+		}
+		// Vertical pass: bufB -> bufA.
+		for y := 0; y < rh; y++ {
+			ky0 := max(0, y-radius)
+			ky1 := min(rh-1, y+radius)
+			for x := 0; x < rw; x++ {
+				var sr, sg, sb, sa, cnt int
+				for ky := ky0; ky <= ky1; ky++ {
+					off := (ky*rw + x) * 4
+					sr += int(bufB[off+0])
+					sg += int(bufB[off+1])
+					sb += int(bufB[off+2])
+					sa += int(bufB[off+3])
+					cnt++
+				}
+				doff := (y*rw + x) * 4
+				bufA[doff+0] = uint8(sr / cnt)
+				bufA[doff+1] = uint8(sg / cnt)
+				bufA[doff+2] = uint8(sb / cnt)
+				bufA[doff+3] = uint8(sa / cnt)
+			}
+		}
+	}
+
+	for y := 0; y < rh; y++ {
+		for x := 0; x < rw; x++ {
+			off := dst.PixOffset(x0+x, y0+y)
+			boff := (y*rw + x) * 4
+			copy(dst.Pix[off:off+4], bufA[boff:boff+4])
 		}
 	}
 }

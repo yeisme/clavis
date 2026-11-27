@@ -85,3 +85,40 @@ func TestDocumentUndoRedoAndFlattenMosaicRectArrowText(t *testing.T) {
 		t.Fatalf("expected blue arrow tip pixel at (95,90), got %v", tipPx)
 	}
 }
+
+func TestAnnotateV2StepPenHighlighterBlurCropAndBeautify(t *testing.T) {
+	rawPNG := buildPatternPNG(200, 140)
+	doc, err := NewDocumentFromPNG(rawPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc.AddShape(Shape{Tool: ToolStep, P1: Point{30, 30}, Color: ColorRGBA{255, 59, 48, 255}, StrokeWidth: 4})
+	doc.AddShape(Shape{Tool: ToolStep, P1: Point{70, 30}, Color: ColorRGBA{10, 132, 255, 255}, StrokeWidth: 4})
+	if doc.NextStepNumber() != 3 {
+		t.Fatalf("NextStepNumber=%d, want 3", doc.NextStepNumber())
+	}
+	doc.AddShape(Shape{
+		Tool:        ToolPen,
+		Points:      []Point{{10, 110}, {40, 120}, {80, 115}},
+		Color:       ColorRGBA{48, 209, 88, 255},
+		StrokeWidth: 4,
+	})
+	doc.AddShape(Shape{
+		Tool:        ToolHighlighter,
+		Points:      []Point{{20, 70}, {120, 70}},
+		Color:       ColorRGBA{255, 204, 0, 255},
+		StrokeWidth: 16,
+	})
+	doc.AddShape(Shape{Tool: ToolBlur, P1: Point{130, 10}, P2: Point{190, 60}, BlurRadius: 8})
+
+	doc.SetCrop(image.Rect(10, 10, 150, 110))
+	doc.SetBeautify(&BeautifyOptions{Preset: "ocean", Padding: 24, CornerRadius: 12})
+
+	outPNG, outImg, err := Flatten(doc)
+	if err != nil {
+		t.Fatalf("Flatten v2 failed: %v", err)
+	}
+	if len(outPNG) == 0 || outImg.Bounds().Dx() != 140+48 || outImg.Bounds().Dy() != 100+48 {
+		t.Fatalf("unexpected cropped+beautified dims: %v", outImg.Bounds())
+	}
+}

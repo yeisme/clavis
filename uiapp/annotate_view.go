@@ -189,25 +189,27 @@ func renderAnnotateOTFText(dst *image.RGBA, pos annotate.Point, txt string, font
 }
 
 type annotateControllerState struct {
-	mu          sync.Mutex
-	open        bool
-	doc         *annotate.Document
-	tool        annotate.ToolKind
-	colorIdx    int
-	strokeWidth float64
-	dragging    bool
-	dragStart   annotate.Point
-	dragCur     annotate.Point
-	textEditing   bool
-	textComposing bool
-	textAnchor    annotate.Point
-	textDraft     string
-	canvasW     float32
-	canvasH     float32
-	canvasHdl   ui.Handle
-	bmpVersion  uint64
-	cachedBmp   *ui.Bitmap
-	statusMsg   string
+	mu             sync.Mutex
+	open           bool
+	doc            *annotate.Document
+	tool           annotate.ToolKind
+	colorIdx       int
+	strokeWidth    float64
+	dragging       bool
+	dragStart      annotate.Point
+	dragCur        annotate.Point
+	dragPoints     []annotate.Point
+	beautifyPreset int
+	textEditing    bool
+	textComposing  bool
+	textAnchor     annotate.Point
+	textDraft      string
+	canvasW        float32
+	canvasH        float32
+	canvasHdl      ui.Handle
+	bmpVersion     uint64
+	cachedBmp      *ui.Bitmap
+	statusMsg      string
 }
 
 func annotateStateFor(c *AppController) *annotateControllerState {
@@ -428,6 +430,107 @@ func (c *AppController) AnnotateRedo() bool {
 	return ok
 }
 
+// ToggleAnnotateBeautify enables/disables 1-click gradient backdrop, shadow, and rounded corners.
+func (c *AppController) ToggleAnnotateBeautify() bool {
+	st := annotateStateFor(c)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.doc == nil {
+		return false
+	}
+	if st.doc.BeautifyOptionsCopy() != nil {
+		st.doc.SetBeautify(nil)
+		c.refreshAnnotateBitmapLocked(st)
+		return false
+	}
+	presets := annotate.BeautifyPresets()
+	preset := presets[st.beautifyPreset%len(presets)].ID
+	st.doc.SetBeautify(&annotate.BeautifyOptions{Preset: preset, Padding: 48, CornerRadius: 16})
+	c.refreshAnnotateBitmapLocked(st)
+	return true
+}
+
+// CycleAnnotateBeautifyPreset advances through Beautify gradient presets and activates Beautify.
+func (c *AppController) CycleAnnotateBeautifyPreset() string {
+	st := annotateStateFor(c)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	presets := annotate.BeautifyPresets()
+	st.beautifyPreset = (st.beautifyPreset + 1) % len(presets)
+	preset := presets[st.beautifyPreset]
+	if st.doc != nil {
+		st.doc.SetBeautify(&annotate.BeautifyOptions{Preset: preset.ID, Padding: 48, CornerRadius: 16})
+		c.refreshAnnotateBitmapLocked(st)
+	}
+	return preset.Name
+}
+
+// ClearAnnotateCrop clears any active non-destructive crop on the annotation document.
+func (c *AppController) ClearAnnotateCrop() {
+	st := annotateStateFor(c)
+	st.mu.Lock()
+	if st.doc != nil {
+		st.doc.ClearCrop()
+		c.refreshAnnotateBitmapLocked(st)
+	}
+	st.mu.Unlock()
+}
+
+// PinAnnotatePNG flattens the current annotation document into a floating Pin window and closes Annotate.
+func (c *AppController) PinAnnotatePNG() error {
+	outPNG, err := c.FlattenAnnotatePNG()
+	if err != nil {
+		return err
+	}
+	if _, err := c.PinImagePNG(outPNG); err != nil {
+		return err
+	}
+	c.CloseAnnotateWindow()
+	return nil
+}
+
+// OCRAnnotateOffline runs macOS Vision.framework OCR offline on the current annotation canvas.
+func (c *AppController) OCRAnnotateOffline() {
+	outPNG, err := c.FlattenAnnotatePNG()
+	if err != nil {
+		c.ShowToastOrHUD(err.Error())
+		return
+	}
+	c.runOfflineVisionOCR(outPNG)
+}
+
+// ScanAnnotateQR scans the current annotation canvas offline for QR/barcode payloads.
+func (c *AppController) ScanAnnotateQR() {
+	outPNG, err := c.FlattenAnnotatePNG()
+	if err != nil {
+		c.ShowToastOrHUD(err.Error())
+		return
+	}
+	c.runOfflineVisionQR(outPNG)
+}
+
+// CaptureAndOfflineOCR captures an interactive region and runs offline macOS Vision OCR.
+func (c *AppController) CaptureAndOfflineOCR() {
+	if c == nil || c.capturer == nil {
+		return
+	}
+	regCtx, done := c.ensureRuntime().Begin(runtimeKindCapture, "Offline Vision OCR")
+	defer done()
+	ctx, cancel := context.WithTimeout(regCtx, 45*time.Second)
+	defer cancel()
+	res, err := c.capturer.CaptureInteractive(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			c.ShowToastOrHUD(err.Error())
+		}
+		return
+	}
+	if res.Cancelled || len(res.PNG) == 0 {
+		return
+	}
+	c.runOfflineVisionOCR(res.PNG)
+}
+
 func (c *AppController) FlattenAnnotatePNG() ([]byte, error) {
 	st := annotateStateFor(c)
 	st.mu.Lock()
@@ -550,6 +653,7 @@ func (c *AppController) SaveAnnotatePNG() (string, error) {
 			return "", err
 		}
 	}
+	c.recordCaptureAssetPNG(savedPath, 0, 0, int64(len(outPNG)))
 	c.CloseAnnotateWindow()
 	c.ShowToastOrHUD(savedPath)
 	return savedPath, nil
@@ -668,7 +772,12 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				}
 				toolBtn("ann-tool-rect", pickLang(zh, "矩形", "Rect"), annotate.ToolRect)
 				toolBtn("ann-tool-arrow", pickLang(zh, "箭头", "Arrow"), annotate.ToolArrow)
+				toolBtn("ann-tool-step", i18n.T("annotate.tool.step"), annotate.ToolStep)
+				toolBtn("ann-tool-highlight", i18n.T("annotate.tool.highlighter"), annotate.ToolHighlighter)
+				toolBtn("ann-tool-pen", i18n.T("annotate.tool.pen"), annotate.ToolPen)
 				toolBtn("ann-tool-mosaic", pickLang(zh, "马赛克", "Mosaic"), annotate.ToolMosaic)
+				toolBtn("ann-tool-blur", i18n.T("annotate.tool.blur"), annotate.ToolBlur)
+				toolBtn("ann-tool-crop", i18n.T("annotate.tool.crop"), annotate.ToolCrop)
 				toolBtn("ann-tool-text", pickLang(zh, "文字", "Text"), annotate.ToolText)
 
 				kitDivider(c, theme)
@@ -677,7 +786,7 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				for i, p := range pal {
 					idx := i
 					swColor := ui.RGBA(p.Color.R, p.Color.G, p.Color.B, float32(p.Color.A)/255)
-					b := ui.ButtonBase(c).Key("ann-color-"+p.Name).Width(space18).Height(space18).Radius(radiusPill).Background(swColor).FocusRing(false)
+					b := ui.ButtonBase(c).Key("ann-color-" + p.Name).Width(space18).Height(space18).Radius(radiusPill).Background(swColor).FocusRing(false)
 					if curColorIdx == idx {
 						b.Border(space2, theme.Text)
 					} else {
@@ -718,6 +827,36 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				}
 
 				ui.Spacer(c)
+
+				if doc != nil {
+					bActive := doc.BeautifyOptionsCopy() != nil
+					bBtn := ui.ButtonBase(c).Key("ann-beautify").Label(i18n.T("annotate.beautify")).Padding(space2, space8).Radius(radiusChip).FocusRing(false)
+					if bActive {
+						bBtn.Background(theme.Accent.Alpha(alphaSubtle)).Border(space1, theme.Accent.Alpha(alphaHalf))
+					} else {
+						bBtn.Background(theme.Surface).Border(space1, hairline(theme))
+					}
+					bBtn.Children(func() {
+						ui.Text(c, i18n.T("annotate.beautify")).FontSize(typeMeta).FontWeight(600).TextColor(theme.Text).SingleLine()
+					})
+					if bBtn.Clicked() {
+						a.ToggleAnnotateBeautify()
+					}
+					if bActive {
+						st.mu.Lock()
+						presets := annotate.BeautifyPresets()
+						pName := presets[st.beautifyPreset%len(presets)].Name
+						st.mu.Unlock()
+						if ui.Button(c, i18n.Tf("annotate.beautify.preset", pName)).Key("ann-beautify-preset").Padding(space2, space6).Clicked() {
+							a.CycleAnnotateBeautifyPreset()
+						}
+					}
+					if doc.Crop() != nil {
+						if ui.Button(c, i18n.T("annotate.tool.clear_crop")).Key("ann-clear-crop").Padding(space2, space6).Clicked() {
+							a.ClearAnnotateCrop()
+						}
+					}
+				}
 
 				if canUndo {
 					if ui.Button(c, pickLang(zh, "撤销", "Undo")).Key("ann-undo").Padding(space2, space8).Clicked() {
@@ -840,14 +979,34 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				st.canvasHdl.RequestFocus(c)
 				pt := mapPt(ev.X, ev.Y)
 				st.mu.Lock()
-				if st.tool == annotate.ToolText {
+				switch st.tool {
+				case annotate.ToolText:
 					st.textAnchor = pt
 					st.textEditing = true
 					st.dragging = false
-				} else {
+					st.dragPoints = nil
+				case annotate.ToolStep:
+					col := pal[st.colorIdx%len(pal)].Color
+					sw := st.strokeWidth
+					st.dragging = false
+					st.dragPoints = nil
+					st.mu.Unlock()
+					a.AddAnnotateShape(annotate.Shape{
+						Tool:        annotate.ToolStep,
+						P1:          pt,
+						Color:       col,
+						StrokeWidth: sw,
+					})
+					return true
+				default:
 					st.dragStart = pt
 					st.dragCur = pt
 					st.dragging = true
+					if st.tool == annotate.ToolPen || st.tool == annotate.ToolHighlighter {
+						st.dragPoints = []annotate.Point{pt}
+					} else {
+						st.dragPoints = nil
+					}
 				}
 				st.mu.Unlock()
 				return true
@@ -855,7 +1014,11 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 			case ui.InputPointerMove:
 				st.mu.Lock()
 				if st.dragging {
-					st.dragCur = mapPt(ev.X, ev.Y)
+					pt := mapPt(ev.X, ev.Y)
+					st.dragCur = pt
+					if st.tool == annotate.ToolPen || st.tool == annotate.ToolHighlighter {
+						st.dragPoints = append(st.dragPoints, pt)
+					}
 					st.mu.Unlock()
 					return true
 				}
@@ -866,20 +1029,35 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				wasDragging := st.dragging
 				startPt := st.dragStart
 				endPt := mapPt(ev.X, ev.Y)
+				pts := append([]annotate.Point(nil), st.dragPoints...)
 				tool := st.tool
 				col := pal[st.colorIdx%len(pal)].Color
 				sw := st.strokeWidth
 				st.dragging = false
+				st.dragPoints = nil
+				docRef := st.doc
 				st.mu.Unlock()
-				if wasDragging && !ev.Canceled && math.Hypot(endPt.X-startPt.X, endPt.Y-startPt.Y) >= 4 {
-					a.AddAnnotateShape(annotate.Shape{
-						Tool:        tool,
-						P1:          startPt,
-						P2:          endPt,
-						Color:       col,
-						StrokeWidth: sw,
-						MosaicBlock: 14,
-					})
+				if wasDragging && !ev.Canceled {
+					if tool == annotate.ToolCrop && docRef != nil {
+						rect := image.Rect(int(startPt.X), int(startPt.Y), int(endPt.X), int(endPt.Y)).Canon()
+						if rect.Dx() >= 16 && rect.Dy() >= 16 {
+							docRef.SetCrop(rect)
+							st.mu.Lock()
+							a.refreshAnnotateBitmapLocked(st)
+							st.mu.Unlock()
+						}
+					} else if math.Hypot(endPt.X-startPt.X, endPt.Y-startPt.Y) >= 4 || len(pts) >= 2 {
+						a.AddAnnotateShape(annotate.Shape{
+							Tool:        tool,
+							P1:          startPt,
+							P2:          endPt,
+							Points:      pts,
+							Color:       col,
+							StrokeWidth: sw,
+							MosaicBlock: 14,
+							BlurRadius:  10,
+						})
+					}
 				}
 				return wasDragging
 			}
@@ -946,6 +1124,19 @@ func (a *AppController) AnnotateView(c *ui.Context) {
 				a.CloseAnnotateWindow()
 			}
 			if doc != nil {
+				if ui.Button(c, i18n.T("annotate.action.pin")).Key("ann-pin").Padding(space2, space8).Clicked() {
+					if err := a.PinAnnotatePNG(); err != nil {
+						st.mu.Lock()
+						st.statusMsg = err.Error()
+						st.mu.Unlock()
+					}
+				}
+				if ui.Button(c, i18n.T("annotate.action.offline_ocr")).Key("ann-offline-ocr").Padding(space2, space8).Clicked() {
+					a.OCRAnnotateOffline()
+				}
+				if ui.Button(c, i18n.T("annotate.action.scan_qr")).Key("ann-scan-qr").Padding(space2, space8).Clicked() {
+					a.ScanAnnotateQR()
+				}
 				askLbl := "Ask AI"
 				if ui.Button(c, askLbl).Key("ann-ask-ai").Label(askLbl).Padding(space2, space10).Clicked() {
 					_ = a.SendAnnotateToAI("Inspect this annotated screenshot carefully and explain or diagnose what it shows.")

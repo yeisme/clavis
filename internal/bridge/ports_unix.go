@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -25,8 +26,8 @@ func listUnixPorts(ctx context.Context) ([]host.ListeningPort, error) {
 	return ParseLsofListeningPorts(string(out)), nil
 }
 func killUnix(ctx context.Context, pid int, force bool) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid pid %d", pid)
+	if pid <= 1 || pid == os.Getpid() {
+		return fmt.Errorf("refusing to terminate protected pid %d", pid)
 	}
 	sig := syscall.SIGTERM
 	if force {
@@ -164,6 +165,7 @@ func (b *darwinBridge) CaptureEditableField(ctx context.Context) (host.EditableF
 	defer cfRelease(focused)
 	return host.EditableFieldSnapshot{Value: copyAXStringAttr(focused, "AXValue", 0), SelectedText: copyAXStringAttr(focused, "AXSelectedText", 0)}, nil
 }
+
 type replaceFieldOps struct {
 	setSelectedText func(string) bool
 	setValue        func(string) bool

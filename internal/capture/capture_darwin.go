@@ -4,7 +4,10 @@ package capture
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strconv"
+	"time"
 )
 
 const macOSCaptureBin = "/usr/sbin/screencapture"
@@ -44,6 +47,32 @@ func (c *darwinCapturer) CaptureInteractive(ctx context.Context) (Result, error)
 func (c *darwinCapturer) CaptureFull(ctx context.Context) (Result, error) {
 	return c.run(ctx, "-r", "-x")
 }
+
+func (c *darwinCapturer) CaptureWindow(ctx context.Context) (Result, error) {
+	return c.run(ctx, "-w", "-i", "-r", "-x")
+}
+
+func (c *darwinCapturer) CaptureDelayed(ctx context.Context, delay time.Duration, interactive bool) (Result, error) {
+	secs := int(delay.Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	flags := []string{"-T", strconv.Itoa(secs), "-r", "-x"}
+	if interactive {
+		flags = append([]string{"-i"}, flags...)
+	}
+	return c.run(ctx, flags...)
+}
+
+func (c *darwinCapturer) CaptureRegion(ctx context.Context, x, y, w, h int) (Result, error) {
+	if w <= 0 || h <= 0 {
+		return Result{}, fmt.Errorf("capture: invalid region %dx%d", w, h)
+	}
+	rectArg := fmt.Sprintf("%d,%d,%d,%d", x, y, w, h)
+	return c.run(ctx, "-R", rectArg, "-r", "-x")
+}
+
+var _ ExtendedCapturer = (*darwinCapturer)(nil)
 
 func (c *darwinCapturer) run(ctx context.Context, flags ...string) (Result, error) {
 	if ctx == nil {

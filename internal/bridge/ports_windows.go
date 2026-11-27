@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"time"
 
@@ -25,8 +26,8 @@ func (b *windowsBridge) ListListeningPorts(ctx context.Context) ([]host.Listenin
 }
 
 func (b *windowsBridge) KillProcess(ctx context.Context, pid int, force bool) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid pid %d", pid)
+	if pid <= 1 || pid == os.Getpid() {
+		return fmt.Errorf("refusing to terminate protected pid %d", pid)
 	}
 	args := []string{"/PID", fmt.Sprint(pid)}
 	if force {

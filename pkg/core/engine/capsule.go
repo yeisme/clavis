@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -339,6 +340,7 @@ const (
 	EffectBlockClipboardApp      EffectType = "block_clipboard_app"
 	EffectSaveClipboardAsSnippet EffectType = "save_clipboard_as_snippet"
 	EffectAddToPasteStack        EffectType = "add_to_paste_stack"
+	EffectRunUtilityAction       EffectType = "run_utility_action"
 )
 
 // Effect describes a side effect that the host/coordinator should perform.
@@ -1380,6 +1382,11 @@ func AvailableItemActionsWithConfig(item OmniboxItem, cfg config.ClavisConfig) [
 			{ID: "compose", Label: i18n.T("engine.action.compose_prompt"), Shortcut: "↵"},
 			{ID: "copy_template", Label: i18n.T("engine.action.copy_template"), Shortcut: modKey() + "↵"},
 		}
+	case ItemPortProcess:
+		return []OmniboxActionSpec{
+			{ID: "confirm_kill", Label: copyMatrixLabel(fmt.Sprintf("终止进程 PID %d (SIGTERM)", item.PortPID), fmt.Sprintf("Confirm SIGTERM (PID %d)", item.PortPID)), Shortcut: "↵"},
+			{ID: "copy", Label: copyMatrixLabel("复制端口信息", "Copy Port Info"), Shortcut: modKey() + "↵"},
+		}
 	case ItemWorkflow:
 		return []OmniboxActionSpec{
 			{ID: "run_workflow", Label: "Run Workflow", Shortcut: "↵"},
@@ -1863,6 +1870,14 @@ func executeOmniboxItemWithAction(item OmniboxItem, actionID string, next State,
 		}
 
 	case ItemUtility:
+		if strings.HasPrefix(item.ID, "utility:qr:") || strings.HasPrefix(item.ID, "utility:timer:") || strings.HasPrefix(item.ID, "utility:pomo:") {
+			clearPhaseFields(&next)
+			next.Phase = PhaseHidden
+			return next, []Effect{
+				{Type: EffectRunUtilityAction, Mode: item.ID, Text: item.UtilityValue},
+				{Type: EffectClose},
+			}
+		}
 		val := item.UtilityValue
 		secretLabel := ""
 		if item.UtilitySensitive {
@@ -1959,6 +1974,12 @@ func executeOmniboxItemWithAction(item OmniboxItem, actionID string, next State,
 		}
 
 	case ItemPortProcess:
+		if item.PortPID <= 1 || item.PortPID == os.Getpid() {
+			clearPhaseFields(&next)
+			next.Phase = PhaseHUD
+			next.HUDMessage = fmt.Sprintf("Refusing to terminate protected PID %d", item.PortPID)
+			return next, []Effect{{Type: EffectPresentCapsule}}
+		}
 		act := config.CLIAction("kill", "-TERM", strconv.Itoa(item.PortPID))
 		ctxCopy := next.Context
 		clearPhaseFields(&next)

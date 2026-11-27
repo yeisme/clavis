@@ -651,6 +651,9 @@ func evaluateAdvancedUtility(q string, now time.Time) []OmniboxItem {
 	if out := evaluateDateMath(q, now); len(out) > 0 {
 		return out
 	}
+	if out := evaluateSystemUtility(q, now); len(out) > 0 {
+		return out
+	}
 	return evaluateDevUtility(q, now)
 }
 func parseFloat(s string) float64 { v, _ := strconv.ParseFloat(s, 64); return v }

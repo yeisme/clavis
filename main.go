@@ -22,6 +22,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/yeisme/clavis/internal/apps"
 	"github.com/yeisme/clavis/internal/bridge"
+	"github.com/yeisme/clavis/internal/capture"
 	"github.com/yeisme/clavis/internal/daemon"
 	"github.com/yeisme/clavis/internal/diag"
 	"github.com/yeisme/clavis/internal/filesearch"
@@ -193,6 +194,8 @@ type desktopApp struct {
 	supervisor               *daemon.ResidentSupervisor
 	workPool                 *runtimecoord.WorkPool
 	telemetry                *telemetry.Collector
+	captureAssets            *storage.CaptureAssetStore
+	pinWindows               map[string]*mygo.Window
 	frecencySyncer           *daemon.FrecencySyncer
 	configWatcher            *watcher.ConfigWatcher
 	dictionaryWatcher        *watcher.DictionaryWatcher
@@ -608,21 +611,32 @@ func (a *desktopApp) start() {
 		lexiconTopWords = sharedLexiconTopWordsReader(learningStore)
 	}
 
+	var captureAssets *storage.CaptureAssetStore
+	if sqliteStore != nil && sqliteStore.Pool() != nil {
+		captureAssets = storage.NewCaptureAssetStore(sqliteStore.Pool())
+	}
+	recorder := capture.NewRecorder()
+
 	controller := uiapp.NewAppController(uiapp.Options{
-		ConfigStore:      cfgStore,
-		DataDir:          dataDir,
-		LogDir:           diag.DefaultLogDir(),
-		ClipboardStore:   clipStore,
-		AIUsageDaily:     aiUsageDaily,
-		AIUsageRecorder:  aiUsageRecorder,
-		LexiconHitsDaily: lexiconHitsDaily,
-		LexiconTopWords:  lexiconTopWords,
-		SecretStore:      secretStore,
-		Bridge:           hostBridge,
-		AppProvider:      appProvider,
-		AuditLog:         auditLog,
-		WorkPool:         workPool,
-		Telemetry:        collector,
+		ConfigStore:       cfgStore,
+		DataDir:           dataDir,
+		LogDir:            diag.DefaultLogDir(),
+		ClipboardStore:    clipStore,
+		AIUsageDaily:      aiUsageDaily,
+		AIUsageRecorder:   aiUsageRecorder,
+		LexiconHitsDaily:  lexiconHitsDaily,
+		LexiconTopWords:   lexiconTopWords,
+		SecretStore:       secretStore,
+		Bridge:            hostBridge,
+		AppProvider:       appProvider,
+		AuditLog:          auditLog,
+		WorkPool:          workPool,
+		Telemetry:         collector,
+		CaptureAssets:     captureAssets,
+		Recorder:          recorder,
+		OnOpenPinWindow:   a.handleOpenPinWindow,
+		OnUpdatePinWindow: a.handleUpdatePinWindow,
+		OnClosePinWindow:  a.handleClosePinWindow,
 		ClipboardWriter: func(text string) {
 			mygo.Clipboard.WriteText(text)
 		},
@@ -944,6 +958,8 @@ func (a *desktopApp) start() {
 	a.supervisor = sup
 	a.workPool = workPool
 	a.telemetry = collector
+	a.captureAssets = captureAssets
+	a.pinWindows = make(map[string]*mygo.Window)
 	a.frecencySyncer = frecencySyncer
 	a.capsulePanel = capsulePanel
 	a.promptPanel = promptPanel
@@ -1267,6 +1283,17 @@ func (a *desktopApp) setupTray() {
 			Icon:  menuIcon(uiapp.TrayMenuIconClipboard),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.openOmnibox(config.TabClipboard)
+			},
+		},
+		{
+			Label: i18n.T("tray.unghost_pins"),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.mu.Lock()
+				ctrl := a.controller
+				a.mu.Unlock()
+				if ctrl != nil {
+					ctrl.DisableAllPinGhost()
+				}
 			},
 		},
 		mygo.Separator(),
@@ -2981,6 +3008,99 @@ func (a *desktopApp) handleCloseAnnotateWindow() {
 			if win != nil && win.IsVisible() {
 				win.Hide()
 				a.restorePreviousAppFocus()
+			}
+		})
+	})
+}
+
+func (a *desktopApp) handleOpenPinWindow(pinID string) {
+	a.goTrack(func(ctx context.Context) {
+		if ctx.Err() != nil || !mygo.App.IsReady() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.mu.Lock()
+			ctrl := a.controller
+			if a.pinWindows == nil {
+				a.pinWindows = make(map[string]*mygo.Window)
+			}
+			existing := a.pinWindows[pinID]
+			a.mu.Unlock()
+			if ctrl == nil {
+				return
+			}
+			st, ok := ctrl.PinSnapshot(pinID)
+			if !ok {
+				return
+			}
+			if existing != nil {
+				existing.ShowInactive()
+				existing.Invalidate()
+				return
+			}
+			w := max(180, min(960, int(float64(st.Width)*st.Zoom)))
+			h := max(120, min(720, int(float64(st.Height)*st.Zoom)))
+			spec := uiapp.FloatingSurfaceSpecWithElevation(ctrl.Config().Main.Appearance, h, uiapp.SurfaceElevationRaised, mygo.VibrancyNone, uiapp.DismissExplicit, uiapp.FocusNever)
+			id := pinID
+			win := mygo.NewWindow(uiapp.FloatingSurface(mygo.WindowOptions{
+				Title:       i18n.T("pin.title"),
+				Width:       w,
+				Height:      h,
+				Panel:       true,
+				Hidden:      true,
+				Frameless:   true,
+				Transparent: true,
+				AlwaysOnTop: true,
+				SkipTaskbar: true,
+				Opacity:     st.Opacity,
+				Content: ui.View(func(c *ui.Context) {
+					ctrl.PinWindowView(c, id)
+				}),
+			}, spec))
+			a.mu.Lock()
+			a.pinWindows[pinID] = win
+			a.mu.Unlock()
+			win.ShowInactive()
+			win.Invalidate()
+		})
+	})
+}
+
+func (a *desktopApp) handleUpdatePinWindow(st uiapp.PinWindowState) {
+	a.goTrack(func(ctx context.Context) {
+		if ctx.Err() != nil || !mygo.App.IsReady() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.mu.Lock()
+			win := a.pinWindows[st.ID]
+			a.mu.Unlock()
+			if win == nil {
+				return
+			}
+			win.SetIgnoreMouseEvents(st.Ghost)
+			win.SetOpacity(st.Opacity)
+			b := win.Bounds()
+			b.Width = max(140, min(1400, int(float64(st.Width)*st.Zoom)))
+			b.Height = max(100, min(1000, int(float64(st.Height)*st.Zoom)))
+			win.SetBounds(b)
+			win.Invalidate()
+		})
+	})
+}
+
+func (a *desktopApp) handleClosePinWindow(pinID string) {
+	a.goTrack(func(ctx context.Context) {
+		if ctx.Err() != nil || !mygo.App.IsReady() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.mu.Lock()
+			win := a.pinWindows[pinID]
+			delete(a.pinWindows, pinID)
+			a.mu.Unlock()
+			if win != nil {
+				win.Hide()
 			}
 		})
 	})

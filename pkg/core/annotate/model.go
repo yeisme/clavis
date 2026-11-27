@@ -14,10 +14,15 @@ import (
 type ToolKind string
 
 const (
-	ToolRect   ToolKind = "rect"
-	ToolArrow  ToolKind = "arrow"
-	ToolMosaic ToolKind = "mosaic"
-	ToolText   ToolKind = "text"
+	ToolRect        ToolKind = "rect"
+	ToolArrow       ToolKind = "arrow"
+	ToolMosaic      ToolKind = "mosaic"
+	ToolText        ToolKind = "text"
+	ToolStep        ToolKind = "step"
+	ToolHighlighter ToolKind = "highlighter"
+	ToolPen         ToolKind = "pen"
+	ToolBlur        ToolKind = "blur"
+	ToolCrop        ToolKind = "crop"
 )
 
 // Point specifies coordinates in source image pixel space ([0..Width], [0..Height]).
@@ -57,9 +62,12 @@ type Shape struct {
 	Tool        ToolKind  `json:"tool"`
 	P1          Point     `json:"p1"`
 	P2          Point     `json:"p2"`
+	Points      []Point   `json:"points,omitempty"`
 	Color       ColorRGBA `json:"color"`
 	StrokeWidth float64   `json:"strokeWidth"`
 	MosaicBlock int       `json:"mosaicBlock,omitempty"`
+	BlurRadius  int       `json:"blurRadius,omitempty"`
+	StepNumber  int       `json:"stepNumber,omitempty"`
 	Text        string    `json:"text,omitempty"`
 	FontSize    float64   `json:"fontSize,omitempty"`
 }
@@ -73,6 +81,8 @@ type Document struct {
 	Base      image.Image
 	Shapes    []Shape
 	redoStack []Shape
+	cropRect  *image.Rectangle
+	beautify  *BeautifyOptions
 	Version   uint64
 }
 
@@ -131,12 +141,118 @@ func (d *Document) AddShape(s Shape) {
 	if s.Tool == ToolMosaic && s.MosaicBlock <= 0 {
 		s.MosaicBlock = 14
 	}
+	if s.Tool == ToolBlur && s.BlurRadius <= 0 {
+		s.BlurRadius = 10
+	}
+	if s.Tool == ToolStep && s.StepNumber <= 0 {
+		maxStep := 0
+		for _, cur := range d.Shapes {
+			if cur.Tool == ToolStep && cur.StepNumber > maxStep {
+				maxStep = cur.StepNumber
+			}
+		}
+		s.StepNumber = maxStep + 1
+	}
+	if s.Tool == ToolHighlighter {
+		if s.StrokeWidth < 12 {
+			s.StrokeWidth = 18
+		}
+		if s.Color.A == 255 {
+			s.Color.A = 105
+		}
+	}
 	if s.Tool == ToolText && s.FontSize <= 0 {
 		s.FontSize = 20
 	}
 	d.Shapes = append(d.Shapes, s)
 	d.redoStack = nil
 	d.Version++
+}
+
+// NextStepNumber returns the sequential badge number for the next ToolStep annotation.
+func (d *Document) NextStepNumber() int {
+	if d == nil {
+		return 1
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	maxStep := 0
+	for _, s := range d.Shapes {
+		if s.Tool == ToolStep && s.StepNumber > maxStep {
+			maxStep = s.StepNumber
+		}
+	}
+	return maxStep + 1
+}
+
+// SetCrop applies a non-destructive crop rectangle (in source pixel coordinates).
+func (d *Document) SetCrop(r image.Rectangle) {
+	if d == nil {
+		return
+	}
+	norm := r.Canon()
+	if norm.Dx() < 8 || norm.Dy() < 8 {
+		return
+	}
+	d.mu.Lock()
+	d.cropRect = &norm
+	d.Version++
+	d.mu.Unlock()
+}
+
+// ClearCrop removes any active crop rectangle.
+func (d *Document) ClearCrop() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.cropRect = nil
+	d.Version++
+	d.mu.Unlock()
+}
+
+// Crop returns a copy of the active crop rectangle, if set.
+func (d *Document) Crop() *image.Rectangle {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.cropRect == nil {
+		return nil
+	}
+	cp := *d.cropRect
+	return &cp
+}
+
+// SetBeautify enables or disables (nil) 1-click Beautify backdrop/shadow/rounded corners.
+func (d *Document) SetBeautify(opts *BeautifyOptions) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if opts == nil {
+		d.beautify = nil
+	} else {
+		cp := *opts
+		d.beautify = &cp
+	}
+	d.Version++
+	d.mu.Unlock()
+}
+
+// BeautifyOptionsCopy returns the current Beautify settings, if enabled.
+func (d *Document) BeautifyOptionsCopy() *BeautifyOptions {
+	if d == nil {
+		return nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.beautify == nil {
+		return nil
+	}
+	cp := *d.beautify
+	return &cp
 }
 
 // Undo pops the most recent shape onto the redo stack.

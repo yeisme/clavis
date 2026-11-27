@@ -32,6 +32,14 @@ type Capturer interface {
 	CaptureFull(ctx context.Context) (Result, error)
 }
 
+// ExtendedCapturer provides window, delayed, and explicit region capture on supported platforms.
+type ExtendedCapturer interface {
+	Capturer
+	CaptureWindow(ctx context.Context) (Result, error)
+	CaptureDelayed(ctx context.Context, delay time.Duration, interactive bool) (Result, error)
+	CaptureRegion(ctx context.Context, x, y, w, h int) (Result, error)
+}
+
 // CommandRunner abstracts external capture utilities for pure unit tests.
 type CommandRunner interface {
 	LookPath(file string) (string, error)

@@ -5,18 +5,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/yeisme/clavis/internal/apps"
 	"github.com/yeisme/clavis/internal/bridge"
 	"github.com/yeisme/clavis/internal/capture"
 	"github.com/yeisme/clavis/internal/secrets"
+	"github.com/yeisme/clavis/internal/storage"
 	"github.com/yeisme/clavis/internal/telemetry"
 	"github.com/yeisme/clavis/pkg/core/actions"
 	"github.com/yeisme/clavis/pkg/core/agentsession"
@@ -28,6 +31,7 @@ import (
 	"github.com/yeisme/clavis/pkg/core/host"
 	"github.com/yeisme/clavis/pkg/core/i18n"
 	"github.com/yeisme/clavis/pkg/core/prompt"
+	"github.com/yeisme/clavis/pkg/core/qrcode"
 	runtimecoord "github.com/yeisme/clavis/pkg/core/runtime"
 )
 
@@ -99,9 +103,14 @@ type Options struct {
 	AuditLog         *automation.AuditLog
 	// MCPManager is an optional lifecycle seam. The controller never auto-starts
 	// configured servers; callers explicitly manage opted-in servers.
-	MCPManager MCPManager
-	WorkPool   *runtimecoord.WorkPool
-	Telemetry  *telemetry.Collector
+	MCPManager        MCPManager
+	WorkPool          *runtimecoord.WorkPool
+	Telemetry         *telemetry.Collector
+	CaptureAssets     *storage.CaptureAssetStore
+	Recorder          capture.Recorder
+	OnOpenPinWindow   func(id string)
+	OnUpdatePinWindow func(st PinWindowState)
+	OnClosePinWindow  func(id string)
 }
 
 // uiViewState holds UI-thread widget handles and ephemeral view state.
@@ -287,17 +296,24 @@ type AppController struct {
 	vaultAudit    *secrets.MemoryAuditSink
 	vaultMetaPath string
 
-	aiCancel         context.CancelFunc
-	aiDone           func()
-	runtime          *runtimecoord.Registry
-	runtimeCtx       context.Context
-	runtimeCancel    context.CancelFunc
-	workPool         *runtimecoord.WorkPool
-	telemetry        *telemetry.Collector
-	aiGen            uint64
-	aiOriginBundleID string
-	aiOriginProcess  string
-	transform        *inplaceSession
+	aiCancel          context.CancelFunc
+	aiDone            func()
+	runtime           *runtimecoord.Registry
+	runtimeCtx        context.Context
+	runtimeCancel     context.CancelFunc
+	workPool          *runtimecoord.WorkPool
+	telemetry         *telemetry.Collector
+	captureAssets     *storage.CaptureAssetStore
+	recorder          capture.Recorder
+	OnOpenPinWindow   func(id string)
+	OnUpdatePinWindow func(st PinWindowState)
+	OnClosePinWindow  func(id string)
+	pinMgr            pinManagerState
+	timerMgr          activeTimerState
+	aiGen             uint64
+	aiOriginBundleID  string
+	aiOriginProcess   string
+	transform         *inplaceSession
 
 	// Workflow cancellation and lifecycle guards. A controller owns at most one
 	// active workflow run; starting or stopping another run invalidates the old
@@ -545,6 +561,11 @@ func NewAppController(opts Options) *AppController {
 		runtimeCancel:            runtimeCancel,
 		workPool:                 opts.WorkPool,
 		telemetry:                opts.Telemetry,
+		captureAssets:            opts.CaptureAssets,
+		recorder:                 opts.Recorder,
+		OnOpenPinWindow:          opts.OnOpenPinWindow,
+		OnUpdatePinWindow:        opts.OnUpdatePinWindow,
+		OnClosePinWindow:         opts.OnClosePinWindow,
 		uiState: uiViewState{
 			imeRuleModeDraft: config.IMEModeASCII,
 		},
@@ -707,6 +728,8 @@ func (c *AppController) Close() {
 	}
 
 	c.FlushPendingClipboardDelete()
+	c.StopActiveTimer()
+	c.CloseAllPins()
 
 	cancelSeq := c.clipSearchSeq.Add(1)
 	c.cancelClipboardSearch(cancelSeq)
@@ -1527,6 +1550,36 @@ func (c *AppController) executeEffect(eff engine.Effect, state engine.State) {
 		}
 		if c.PushClipboardEntryToPasteStack(entry) {
 			c.ShowToastOrHUD(i18n.T("clipboard.stack.added"))
+		}
+
+	case engine.EffectRunUtilityAction:
+		switch {
+		case strings.HasPrefix(eff.Mode, "utility:qr:"):
+			pngBytes, err := qrcode.EncodePNG(eff.Text, 256)
+			if err != nil {
+				c.ShowToastOrHUD(err.Error())
+				return
+			}
+			_ = c.ignoreSelfClipboardWrite(func() error {
+				if c.AnnotateCopyWriter != nil {
+					return c.AnnotateCopyWriter(pngBytes)
+				}
+				if mygo.App.IsReady() {
+					return mygo.Clipboard.Write(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, pngBytes))))
+				}
+				return nil
+			})
+			_, _ = c.PinImagePNG(pngBytes)
+			c.ShowToastOrHUD(i18n.T("qr.generated"))
+		case strings.HasPrefix(eff.Mode, "utility:timer:"):
+			if d, err := time.ParseDuration(eff.Text); err == nil && d > 0 {
+				c.StartCountdownTimer("Timer", d)
+			}
+		case strings.HasPrefix(eff.Mode, "utility:pomo:"):
+			workStr, breakStr, _ := strings.Cut(strings.TrimSuffix(eff.Text, "m"), "m/")
+			workMin, _ := strconv.Atoi(strings.TrimSuffix(workStr, "m"))
+			breakMin, _ := strconv.Atoi(strings.TrimSuffix(breakStr, "m"))
+			c.StartPomodoro(workMin, breakMin)
 		}
 
 	case engine.EffectCopyText:
