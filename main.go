@@ -28,6 +28,7 @@ import (
 	"github.com/yeisme/clavis/internal/secrets"
 	"github.com/yeisme/clavis/internal/storage"
 	internalsync "github.com/yeisme/clavis/internal/sync"
+	"github.com/yeisme/clavis/internal/telemetry"
 	"github.com/yeisme/clavis/internal/watcher"
 	"github.com/yeisme/clavis/pkg/core/ai"
 	"github.com/yeisme/clavis/pkg/core/automation"
@@ -36,6 +37,7 @@ import (
 	"github.com/yeisme/clavis/pkg/core/engine"
 	"github.com/yeisme/clavis/pkg/core/host"
 	"github.com/yeisme/clavis/pkg/core/i18n"
+	runtimecoord "github.com/yeisme/clavis/pkg/core/runtime"
 	coresync "github.com/yeisme/clavis/pkg/core/sync"
 	"github.com/yeisme/clavis/uiapp"
 
@@ -189,6 +191,8 @@ type desktopApp struct {
 	hostBridge               bridge.HostService
 	controller               *uiapp.AppController
 	supervisor               *daemon.ResidentSupervisor
+	workPool                 *runtimecoord.WorkPool
+	telemetry                *telemetry.Collector
 	frecencySyncer           *daemon.FrecencySyncer
 	configWatcher            *watcher.ConfigWatcher
 	dictionaryWatcher        *watcher.DictionaryWatcher
@@ -473,6 +477,39 @@ func (a *desktopApp) start() {
 		setAppLocale(tag)
 	}
 
+	collector := telemetry.NewCollector(telemetry.CollectorOptions{})
+	workPool := runtimecoord.NewWorkPool(runtimecoord.WorkPoolOptions{
+		Observer: func(ev runtimecoord.TaskEvent) {
+			if ev.Superseded {
+				return
+			}
+			collector.Observe("workpool_"+ev.Lane.String(), ev.ExecDuration)
+		},
+	})
+	collector.SetWorkPoolProvider(func() telemetry.WorkPoolSnapshot {
+		st := workPool.Stats()
+		lanes := make([]telemetry.WorkPoolLaneSnapshot, len(st.Lanes))
+		for i, ls := range st.Lanes {
+			lanes[i] = telemetry.WorkPoolLaneSnapshot{
+				Name:        runtimecoord.Lane(i).String(),
+				Concurrency: ls.Concurrency,
+				QueueCap:    ls.QueueCap,
+				Queued:      ls.Queued,
+				InFlight:    ls.InFlight,
+				Completed:   ls.Completed,
+				Dropped:     ls.Dropped,
+				Superseded:  ls.Superseded,
+				Panics:      ls.Panics,
+			}
+		}
+		return telemetry.WorkPoolSnapshot{
+			Workers:             st.Workers,
+			Closed:              st.Closed,
+			SingleflightDeduped: st.SingleflightDeduped,
+			Lanes:               lanes,
+		}
+	})
+
 	var sqliteStore *storage.SQLiteClipboardStore
 	var learningStore *storage.LearningStore
 	var learningWriter *storage.LearningWriter
@@ -584,6 +621,8 @@ func (a *desktopApp) start() {
 		Bridge:           hostBridge,
 		AppProvider:      appProvider,
 		AuditLog:         auditLog,
+		WorkPool:         workPool,
+		Telemetry:        collector,
 		ClipboardWriter: func(text string) {
 			mygo.Clipboard.WriteText(text)
 		},
@@ -813,8 +852,48 @@ func (a *desktopApp) start() {
 	)
 
 	sup := daemon.NewResidentSupervisor(cfg.Main.Daemon)
+	sup.SetTelemetry(collector)
+	sup.SetActiveWorkChecker(func() bool {
+		return controller.ActiveOperations() > 0
+	})
 	if sqliteStore != nil {
-		sup.RegisterCompactionHook(daemon.NewSQLiteCompactionHook(sqliteStore.DB()))
+		if pool := sqliteStore.Pool(); pool != nil {
+			pool.SetObserver(func(ev storage.QueryEvent) {
+				collector.RecordSQLQuery(ev.Op, ev.IsWrite, ev.WaitDuration, ev.ExecDuration, ev.Rows, ev.Err)
+			})
+			collector.SetDBProvider(func(dCtx context.Context) (telemetry.DBMetricsSummary, error) {
+				st, err := pool.InspectStats(dCtx)
+				if err != nil {
+					return telemetry.DBMetricsSummary{}, err
+				}
+				return telemetry.DBMetricsSummary{
+					Path:          st.Path,
+					SchemaVersion: st.SchemaVersion,
+					DBSizeBytes:   st.DBSizeBytes,
+					WALSizeBytes:  st.WALSizeBytes,
+					FreelistCount: st.FreelistCount,
+					ReaderCount:   st.ReaderCount,
+					TotalReads:    st.TotalReads,
+					TotalWrites:   st.TotalWrites,
+					SlowQueries:   st.SlowQueries,
+				}, nil
+			})
+			sup.RegisterCompactionHook(daemon.NewWALCompactionHook(
+				func(hCtx context.Context) error {
+					_, _, _, cpErr := pool.Checkpoint(hCtx, storage.CheckpointPassive)
+					return cpErr
+				},
+				pool.Optimize,
+			))
+			if mediaStore != nil {
+				sup.RegisterCompactionHook(func(hCtx context.Context) error {
+					_, gcErr := storage.ReconcileOrphanMedia(hCtx, pool, mediaStore.Dir, 10*time.Minute)
+					return gcErr
+				})
+			}
+		} else {
+			sup.RegisterCompactionHook(daemon.NewSQLiteCompactionHook(sqliteStore.DB()))
+		}
 	}
 	sup.RegisterCompactionHook(daemon.NewCacheTrimHook(appProvider.InvalidateCache))
 	if learningStore != nil {
@@ -863,6 +942,8 @@ func (a *desktopApp) start() {
 	a.hostBridge = hostBridge
 	a.controller = controller
 	a.supervisor = sup
+	a.workPool = workPool
+	a.telemetry = collector
 	a.frecencySyncer = frecencySyncer
 	a.capsulePanel = capsulePanel
 	a.promptPanel = promptPanel
@@ -2934,6 +3015,7 @@ func (a *desktopApp) shutdown() {
 		cw := a.configWatcher
 		dw := a.dictionaryWatcher
 		sup := a.supervisor
+		workPool := a.workPool
 		ctrl := a.controller
 		inputUI := a.inputUI
 		a.inputUI = nil
@@ -2965,6 +3047,11 @@ func (a *desktopApp) shutdown() {
 		if ctrl != nil {
 			_ = ctrl.Stop()
 			ctrl.Close()
+		}
+		if workPool != nil {
+			wpCtx, wpCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = workPool.Close(wpCtx)
+			wpCancel()
 		}
 		if !a.waitBG(bgShutdownWaitTimeout) {
 			fmt.Fprintf(os.Stderr, "Clavis shutdown: timed out waiting for background tasks after %s\n", bgShutdownWaitTimeout)

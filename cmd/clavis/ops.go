@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/yeisme/clavis/internal/bridge"
 	"github.com/yeisme/clavis/internal/diag"
@@ -46,11 +47,21 @@ func runDoctorCommand(stdout, stderr io.Writer, configDir, dataDir string, jsonO
 }
 
 func runDiagCommand(stdout, stderr io.Writer, configDir, dataDir string, jsonOutput bool, args []string) error {
-	if len(args) == 0 || args[0] != "export" {
+	if len(args) == 0 {
 		return usageError(stderr)
 	}
+	switch args[0] {
+	case "export":
+		return runDiagExportCommand(stdout, configDir, dataDir, jsonOutput, args[1:])
+	case "profile":
+		return runDiagProfileCommand(stdout, jsonOutput, args[1:])
+	default:
+		return usageError(stderr)
+	}
+}
+
+func runDiagExportCommand(stdout io.Writer, configDir, dataDir string, jsonOutput bool, rest []string) error {
 	var outPath string
-	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
 		switch {
@@ -85,6 +96,81 @@ func runDiagCommand(stdout, stderr io.Writer, configDir, dataDir string, jsonOut
 		return enc.Encode(res)
 	}
 	_, err = fmt.Fprintf(stdout, "diagnostic bundle written: %s (%d bytes)\n", res.OutputPath, res.SizeBytes)
+	return err
+}
+
+func runDiagProfileCommand(stdout io.Writer, jsonOutput bool, rest []string) error {
+	opts := diag.ProfileOptions{
+		CPUDuration: 2 * time.Second,
+	}
+	explicitKinds := false
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		switch {
+		case arg == "--out" || arg == "-o":
+			if i+1 >= len(rest) || strings.TrimSpace(rest[i+1]) == "" {
+				return &cliExitError{code: exitCodeUsage, err: errors.New("diag profile: --out requires a directory")}
+			}
+			opts.OutDir = rest[i+1]
+			i++
+		case strings.HasPrefix(arg, "--out="):
+			opts.OutDir = strings.TrimPrefix(arg, "--out=")
+			if strings.TrimSpace(opts.OutDir) == "" {
+				return &cliExitError{code: exitCodeUsage, err: errors.New("diag profile: --out requires a directory")}
+			}
+		case arg == "--cpu":
+			if i+1 >= len(rest) || strings.TrimSpace(rest[i+1]) == "" {
+				return &cliExitError{code: exitCodeUsage, err: errors.New("diag profile: --cpu requires a duration")}
+			}
+			dur, err := time.ParseDuration(rest[i+1])
+			if err != nil || dur < 0 || dur > 60*time.Second {
+				return &cliExitError{code: exitCodeUsage, err: fmt.Errorf("diag profile: invalid --cpu duration %q (must be 0..60s)", rest[i+1])}
+			}
+			opts.CPUDuration = dur
+			i++
+		case strings.HasPrefix(arg, "--cpu="):
+			raw := strings.TrimPrefix(arg, "--cpu=")
+			dur, err := time.ParseDuration(raw)
+			if err != nil || dur < 0 || dur > 60*time.Second {
+				return &cliExitError{code: exitCodeUsage, err: fmt.Errorf("diag profile: invalid --cpu duration %q (must be 0..60s)", raw)}
+			}
+			opts.CPUDuration = dur
+		case arg == "--no-cpu":
+			opts.CPUDuration = 0
+		case arg == "--heap":
+			opts.IncludeHeap = true
+			explicitKinds = true
+		case arg == "--allocs":
+			opts.IncludeAllocs = true
+			explicitKinds = true
+		case arg == "--goroutine":
+			opts.IncludeGoroutine = true
+			explicitKinds = true
+		case arg == "--block":
+			opts.IncludeBlock = true
+			explicitKinds = true
+		case arg == "--mutex":
+			opts.IncludeMutex = true
+			explicitKinds = true
+		default:
+			return &cliExitError{code: exitCodeUsage, err: fmt.Errorf("diag profile: unexpected argument %q", arg)}
+		}
+	}
+	if !explicitKinds {
+		opts.IncludeHeap = true
+		opts.IncludeAllocs = true
+		opts.IncludeGoroutine = true
+	}
+	res, err := diag.ExportProfiles(context.Background(), opts)
+	if err != nil {
+		return &cliExitError{code: exitCodeTransport, err: err}
+	}
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	_, err = fmt.Fprintf(stdout, "profiles written to %s (count=%d duration_ms=%d)\n", res.Dir, len(res.Files), res.DurationMs)
 	return err
 }
 

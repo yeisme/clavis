@@ -17,6 +17,7 @@ import (
 	"github.com/yeisme/clavis/internal/bridge"
 	"github.com/yeisme/clavis/internal/capture"
 	"github.com/yeisme/clavis/internal/secrets"
+	"github.com/yeisme/clavis/internal/telemetry"
 	"github.com/yeisme/clavis/pkg/core/actions"
 	"github.com/yeisme/clavis/pkg/core/agentsession"
 	"github.com/yeisme/clavis/pkg/core/ai"
@@ -99,6 +100,8 @@ type Options struct {
 	// MCPManager is an optional lifecycle seam. The controller never auto-starts
 	// configured servers; callers explicitly manage opted-in servers.
 	MCPManager MCPManager
+	WorkPool   *runtimecoord.WorkPool
+	Telemetry  *telemetry.Collector
 }
 
 // uiViewState holds UI-thread widget handles and ephemeral view state.
@@ -286,6 +289,8 @@ type AppController struct {
 	runtime          *runtimecoord.Registry
 	runtimeCtx       context.Context
 	runtimeCancel    context.CancelFunc
+	workPool         *runtimecoord.WorkPool
+	telemetry        *telemetry.Collector
 	aiGen            uint64
 	aiOriginBundleID string
 	aiOriginProcess  string
@@ -521,6 +526,8 @@ func NewAppController(opts Options) *AppController {
 		runtime:                  runtimecoord.NewRegistry(runtimeCtx),
 		runtimeCtx:               runtimeCtx,
 		runtimeCancel:            runtimeCancel,
+		workPool:                 opts.WorkPool,
+		telemetry:                opts.Telemetry,
 		uiState: uiViewState{
 			imeRuleModeDraft: config.IMEModeASCII,
 		},
@@ -554,6 +561,30 @@ func NewAppController(opts Options) *AppController {
 	c.startBackground(c.refreshAgentSessions)
 	c.startBackground(c.runClipboardWorker)
 	return c
+}
+
+// WorkPool returns the bounded priority WorkPool attached to the controller, if any.
+func (c *AppController) WorkPool() *runtimecoord.WorkPool {
+	if c == nil {
+		return nil
+	}
+	return c.workPool
+}
+
+// Telemetry returns the Zero-STW telemetry collector attached to the controller, if any.
+func (c *AppController) Telemetry() *telemetry.Collector {
+	if c == nil {
+		return nil
+	}
+	return c.telemetry
+}
+
+// ActiveOperations returns the number of currently running tracked runtime operations.
+func (c *AppController) ActiveOperations() int {
+	if c == nil || c.runtime == nil {
+		return 0
+	}
+	return c.runtime.Len()
 }
 
 // startBackground owns a controller-scoped goroutine so Close can wait for it

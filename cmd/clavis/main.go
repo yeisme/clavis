@@ -241,7 +241,7 @@ func defaultConfigDir() string {
 }
 
 func usageError(w io.Writer) error {
-	err := errors.New("usage: clavis [--config-dir DIR] [--data-dir DIR] [--json] action list | workflow list | workflow plan WORKFLOW | compile-dict INPUT -o OUTPUT | sync status|plan|run | doctor | diag export [-o FILE] | backup [--out DIR] [--include-secrets] | restore --from DIR [--dry-run] | uninstall [--purge-data] [--backup-dir DIR] [--dry-run]")
+	err := errors.New("usage: clavis [--config-dir DIR] [--data-dir DIR] [--json] action list | workflow list | workflow plan WORKFLOW | compile-dict INPUT -o OUTPUT | sync status|plan|run | doctor | diag export [-o FILE] | diag profile [--out DIR] [--cpu DUR] [--no-cpu] | backup [--out DIR] [--include-secrets] | restore --from DIR [--dry-run] | uninstall [--purge-data] [--backup-dir DIR] [--dry-run]")
 	if w != nil {
 		fmt.Fprintln(w, err)
 	}

@@ -38,6 +38,30 @@ func NewSQLiteCompactionHook(db *sqlite.DB) CompactionHook {
 	}
 }
 
+// NewWALCompactionHook returns a CompactionHook that invokes checkpoint and optimize
+// through a serialized DBPool writer under a 5s bounded timeout.
+func NewWALCompactionHook(checkpoint func(context.Context) error, optimize func(context.Context) error) CompactionHook {
+	return func(ctx context.Context) error {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, sqliteCompactionTimeout)
+		defer cancel()
+
+		var cpErr, optErr error
+		if checkpoint != nil {
+			cpErr = checkpoint(cctx)
+		}
+		if optimize != nil {
+			optErr = optimize(cctx)
+		}
+		return errors.Join(cpErr, optErr)
+	}
+}
+
 // NewCacheTrimHook returns a CompactionHook that invokes each non-nil invalidator.
 func NewCacheTrimHook(invalidators ...func()) CompactionHook {
 	fns := make([]func(), 0, len(invalidators))
@@ -197,11 +221,8 @@ func (s *FrecencySyncer) Sync(now time.Time) bool {
 	s.last = maps.Clone(scores)
 	dispatch := s.dispatch
 	s.mu.Unlock()
-
-	if dispatch == nil {
-		return false
+	if dispatch != nil {
+		dispatch(maps.Clone(scores))
 	}
-	// Send a fresh copy so the receiver cannot alias s.last.
-	dispatch(maps.Clone(scores))
 	return true
 }

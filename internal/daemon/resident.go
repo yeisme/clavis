@@ -2,12 +2,14 @@ package daemon
 
 import (
 	"context"
-	"runtime"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/yeisme/clavis/internal/telemetry"
 	"github.com/yeisme/clavis/pkg/core/config"
 )
 
@@ -16,48 +18,66 @@ const (
 	HealthStatusDegraded     = "degraded"
 	HealthStatusInitializing = "initializing"
 	HealthStatusStopped      = "stopped"
+
+	defaultMemoryHealCooldown = 60 * time.Second
+	memoryHealTimeout         = 5 * time.Second
+	keystrokeRingCap          = 2048
 )
 
 type CompactionHook func(context.Context) error
 type WatchdogProbe func(context.Context) (bool, error)
+
 type HealthSnapshot struct {
-	AllocMB               float64
-	SysMB                 float64
-	NumGoroutine          int
-	Uptime                time.Duration
-	CurrentWPM            float64
-	CurrentCharsPerMinute float64
-	CurrentWordsPerMinute float64
-	P50LatencyUs          float64
-	TotalKeystrokes       uint64
-	P99LatencyUs          float64
-	CompactionRuns        uint64
-	SelfHealCount         uint64
-	Healthy               bool
-	HealthStatus          string
+	AllocMB                float64
+	SysMB                  float64
+	HeapGoalMB             float64
+	GCPauseP99Us           float64
+	NumGoroutine           int
+	GoroutineLeakSuspected bool
+	Uptime                 time.Duration
+	CurrentWPM             float64
+	CurrentCharsPerMinute  float64
+	CurrentWordsPerMinute  float64
+	P50LatencyUs           float64
+	TotalKeystrokes        uint64
+	P99LatencyUs           float64
+	CompactionRuns         uint64
+	SelfHealCount          uint64
+	MemorySelfHealCount    uint64
+	Healthy                bool
+	HealthStatus           string
 }
+
 type telemetryEvent struct {
 	at      time.Time
 	latency int64
 	runes   int
 }
 
-// ResidentSupervisor maintains bounded process health and telemetry for a resident daemon.
+// ResidentSupervisor maintains bounded process health and Zero-STW telemetry for a resident daemon.
 type ResidentSupervisor struct {
 	cfg               config.DaemonConfig
 	started           time.Time
+	sampler           *telemetry.RuntimeSampler
 	lastInteraction   atomic.Int64
 	mu                sync.Mutex
-	events            []telemetryEvent
+	events            [keystrokeRingCap]telemetryEvent
+	evHead            int
+	evCount           int
 	hooks             []CompactionHook
 	probes            []WatchdogProbe
 	probeHealthy      []bool
 	probeObserved     []bool
 	onHealthCheck     func(HealthSnapshot)
+	collector         *telemetry.Collector
+	samplerOverride   func() telemetry.RuntimeSample
+	activeWorkChecker func() bool
+	memHealCooldown   time.Duration
 	idleCompacted     bool
 	lastMemoryCompact atomic.Int64
 	compactions       atomic.Uint64
 	heals             atomic.Uint64
+	memoryHeals       atomic.Uint64
 	total             atomic.Uint64
 	cancel            context.CancelFunc
 	done              chan struct{}
@@ -65,7 +85,12 @@ type ResidentSupervisor struct {
 }
 
 func NewResidentSupervisor(cfg config.DaemonConfig) *ResidentSupervisor {
-	s := &ResidentSupervisor{cfg: cfg, started: time.Now()}
+	s := &ResidentSupervisor{
+		cfg:             cfg,
+		started:         time.Now(),
+		sampler:         telemetry.NewRuntimeSampler(),
+		memHealCooldown: defaultMemoryHealCooldown,
+	}
 	s.lastInteraction.Store(s.started.UnixNano())
 	return s
 }
@@ -77,6 +102,51 @@ func WatchdogInterval(cfg config.DaemonConfig) time.Duration {
 		return time.Second
 	}
 	return interval
+}
+
+// SetTelemetry attaches an optional telemetry.Collector updated on watchdog cycles.
+func (s *ResidentSupervisor) SetTelemetry(c *telemetry.Collector) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.collector = c
+	s.mu.Unlock()
+}
+
+// SetMemoryHealCooldown sets the minimum duration between mild memory self-heal cycles.
+func (s *ResidentSupervisor) SetMemoryHealCooldown(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if d > 0 {
+		s.memHealCooldown = d
+	} else {
+		s.memHealCooldown = defaultMemoryHealCooldown
+	}
+	s.mu.Unlock()
+}
+
+// SetMemorySamplerForTest injects a deterministic RuntimeSample provider for testing.
+func (s *ResidentSupervisor) SetMemorySamplerForTest(fn func() telemetry.RuntimeSample) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.samplerOverride = fn
+	s.mu.Unlock()
+}
+
+// SetActiveWorkChecker registers a predicate reporting whether an interactive user task
+// is currently active so memory self-healing avoids FreeOSMemory stalls.
+func (s *ResidentSupervisor) SetActiveWorkChecker(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.activeWorkChecker = fn
+	s.mu.Unlock()
 }
 
 // UpdateConfig hot-reloads daemon thresholds and resets the watchdog ticker if WatchdogIntervalMs changed.
@@ -110,6 +180,7 @@ func (s *ResidentSupervisor) RegisterCompactionHook(h CompactionHook) {
 	s.hooks = append(s.hooks, h)
 	s.mu.Unlock()
 }
+
 func (s *ResidentSupervisor) RegisterWatchdogProbe(p WatchdogProbe) {
 	if s == nil || p == nil {
 		return
@@ -132,6 +203,7 @@ func (s *ResidentSupervisor) SetOnHealthCheck(fn func(HealthSnapshot)) {
 	s.onHealthCheck = fn
 	s.mu.Unlock()
 }
+
 func (s *ResidentSupervisor) RecordInteraction() {
 	if s == nil {
 		return
@@ -141,6 +213,7 @@ func (s *ResidentSupervisor) RecordInteraction() {
 	s.idleCompacted = false
 	s.mu.Unlock()
 }
+
 func (s *ResidentSupervisor) RecordKeystroke(latencyNs int64, committedRunes int) {
 	if s == nil {
 		return
@@ -150,20 +223,33 @@ func (s *ResidentSupervisor) RecordKeystroke(latencyNs int64, committedRunes int
 	s.total.Add(1)
 	s.mu.Lock()
 	s.idleCompacted = false
-	s.events = append(s.events, telemetryEvent{now, latencyNs, committedRunes})
+	if s.evCount == keystrokeRingCap {
+		s.evCount--
+	}
+	s.events[s.evHead] = telemetryEvent{at: now, latency: latencyNs, runes: committedRunes}
+	s.evHead = (s.evHead + 1) % keystrokeRingCap
+	s.evCount++
 	s.trimLocked(now)
+	col := s.collector
 	s.mu.Unlock()
+
+	if col != nil && latencyNs >= 0 {
+		col.Observe("keystroke", time.Duration(latencyNs))
+	}
 }
+
 func (s *ResidentSupervisor) trimLocked(now time.Time) {
 	cut := now.Add(-60 * time.Second)
-	i := 0
-	for i < len(s.events) && s.events[i].at.Before(cut) {
-		i++
-	}
-	if i > 0 {
-		s.events = append([]telemetryEvent(nil), s.events[i:]...)
+	for s.evCount > 0 {
+		oldest := (s.evHead - s.evCount + keystrokeRingCap) % keystrokeRingCap
+		if !s.events[oldest].at.Before(cut) {
+			break
+		}
+		s.events[oldest] = telemetryEvent{}
+		s.evCount--
 	}
 }
+
 func (s *ResidentSupervisor) Start(ctx context.Context) {
 	if s == nil {
 		return
@@ -203,6 +289,7 @@ func (s *ResidentSupervisor) Start(ctx context.Context) {
 		}
 	}()
 }
+
 func (s *ResidentSupervisor) Stop() {
 	if s == nil {
 		return
@@ -221,6 +308,33 @@ func (s *ResidentSupervisor) Stop() {
 		<-done
 	}
 }
+
+func (s *ResidentSupervisor) sampleRuntime() (telemetry.RuntimeSample, bool) {
+	s.mu.Lock()
+	override := s.samplerOverride
+	col := s.collector
+	sampler := s.sampler
+	s.mu.Unlock()
+
+	var sample telemetry.RuntimeSample
+	if override != nil {
+		sample = override()
+		if sample.CapturedAt.IsZero() {
+			sample.CapturedAt = time.Now().UTC()
+		}
+		if col != nil && sample.NumGoroutine > 0 {
+			st := col.ObserveGoroutines(sample.CapturedAt, sample.NumGoroutine)
+			return sample, st.LeakSuspected
+		}
+		return sample, false
+	}
+	if col != nil {
+		sample = col.SampleRuntime()
+		return sample, col.SentinelStatus().LeakSuspected
+	}
+	return sampler.Sample(), false
+}
+
 func (s *ResidentSupervisor) watchdog(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -228,6 +342,12 @@ func (s *ResidentSupervisor) watchdog(ctx context.Context) {
 	now := time.Now()
 	s.mu.Lock()
 	cfg := s.cfg
+	cooldown := s.memHealCooldown
+	if cooldown <= 0 {
+		cooldown = defaultMemoryHealCooldown
+	}
+	activeChecker := s.activeWorkChecker
+	col := s.collector
 	var doCompact bool
 	if cfg.IdleCompactSeconds > 0 && now.Sub(time.Unix(0, s.lastInteraction.Load())) >= time.Duration(cfg.IdleCompactSeconds)*time.Second {
 		doCompact = !s.idleCompacted
@@ -238,6 +358,7 @@ func (s *ResidentSupervisor) watchdog(ctx context.Context) {
 	probes := append([]WatchdogProbe(nil), s.probes...)
 	healthy := append([]bool(nil), s.probeHealthy...)
 	s.mu.Unlock()
+
 	if doCompact {
 		s.compact(ctx)
 	}
@@ -264,14 +385,27 @@ func (s *ResidentSupervisor) watchdog(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	if cfg.MaxMemoryMB > 0 && m.HeapAlloc > uint64(cfg.MaxMemoryMB)*1024*1024 {
-		last := time.Unix(0, s.lastMemoryCompact.Load())
-		if now.Sub(last) >= time.Minute {
+
+	sample, _ := s.sampleRuntime()
+	if cfg.MaxMemoryMB > 0 && sample.HeapAllocBytes > uint64(cfg.MaxMemoryMB)*1024*1024 {
+		lastNs := s.lastMemoryCompact.Load()
+		if lastNs == 0 || now.Sub(time.Unix(0, lastNs)) >= cooldown {
 			s.lastMemoryCompact.Store(now.UnixNano())
-			s.compact(ctx)
-			runtime.GC()
+			healCtx, cancelHeal := context.WithTimeout(ctx, memoryHealTimeout)
+			s.compact(healCtx)
+			cancelHeal()
+			busy := activeChecker != nil && activeChecker()
+			if !busy {
+				debug.FreeOSMemory()
+			}
+			s.memoryHeals.Add(1)
+			if col != nil {
+				col.RecordEvent(
+					"warn",
+					"self_heal",
+					fmt.Sprintf("mild memory heal alloc=%.1fMB limit=%dMB active_work=%v", sample.AllocMB, cfg.MaxMemoryMB, busy),
+				)
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -284,6 +418,7 @@ func (s *ResidentSupervisor) watchdog(ctx context.Context) {
 		cb(s.Snapshot())
 	}
 }
+
 func (s *ResidentSupervisor) compact(ctx context.Context) {
 	s.compactions.Add(1)
 	s.mu.Lock()
@@ -293,6 +428,7 @@ func (s *ResidentSupervisor) compact(ctx context.Context) {
 		_ = h(ctx)
 	}
 }
+
 func (s *ResidentSupervisor) healthLocked() (bool, string) {
 	if len(s.probes) == 0 {
 		return true, HealthStatusHealthy
@@ -316,34 +452,53 @@ func (s *ResidentSupervisor) healthLocked() (bool, string) {
 	}
 	return true, HealthStatusHealthy
 }
+
 func (s *ResidentSupervisor) Snapshot() HealthSnapshot {
 	if s == nil {
 		return HealthSnapshot{Healthy: false, HealthStatus: HealthStatusStopped}
 	}
 	now := time.Now()
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
+	sample, leakSuspected := s.sampleRuntime()
+
 	s.mu.Lock()
 	s.trimLocked(now)
-	ev := append([]telemetryEvent(nil), s.events...)
-	healthy, status := s.healthLocked()
-	s.mu.Unlock()
 	var runes int
-	lat := make([]int64, 0, len(ev))
-	for _, e := range ev {
+	lat := make([]int64, 0, s.evCount)
+	start := (s.evHead - s.evCount + keystrokeRingCap) % keystrokeRingCap
+	for i := 0; i < s.evCount; i++ {
+		e := s.events[(start+i)%keystrokeRingCap]
 		runes += e.runes
 		lat = append(lat, e.latency)
 	}
+	healthy, status := s.healthLocked()
+	s.mu.Unlock()
+
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 	var p50, p99 float64
 	if len(lat) > 0 {
 		p50 = float64(lat[(len(lat)*50+99)/100-1]) / 1000
 		p99 = float64(lat[(len(lat)*99+99)/100-1]) / 1000
 	}
-	// Events are kept to the rolling 60-second window, so their rune count is
-	// already a chars/minute value. Avoid scaling by the age of the first event:
-	// a burst at startup is still measured over the defined rolling window.
 	cpm := float64(runes)
 	wpm := cpm / 5
-	return HealthSnapshot{AllocMB: float64(m.HeapAlloc) / 1024 / 1024, SysMB: float64(m.Sys) / 1024 / 1024, NumGoroutine: runtime.NumGoroutine(), Uptime: now.Sub(s.started), CurrentWPM: wpm, CurrentCharsPerMinute: cpm, CurrentWordsPerMinute: wpm, P50LatencyUs: p50, TotalKeystrokes: s.total.Load(), P99LatencyUs: p99, CompactionRuns: s.compactions.Load(), SelfHealCount: s.heals.Load(), Healthy: healthy, HealthStatus: status}
+	return HealthSnapshot{
+		AllocMB:                sample.AllocMB,
+		SysMB:                  sample.SysMB,
+		HeapGoalMB:             sample.HeapGoalMB,
+		GCPauseP99Us:           sample.GCPauseP99Us,
+		NumGoroutine:           sample.NumGoroutine,
+		GoroutineLeakSuspected: leakSuspected,
+		Uptime:                 now.Sub(s.started),
+		CurrentWPM:             wpm,
+		CurrentCharsPerMinute:  cpm,
+		CurrentWordsPerMinute:  wpm,
+		P50LatencyUs:           p50,
+		TotalKeystrokes:        s.total.Load(),
+		P99LatencyUs:           p99,
+		CompactionRuns:         s.compactions.Load(),
+		SelfHealCount:          s.heals.Load(),
+		MemorySelfHealCount:    s.memoryHeals.Load(),
+		Healthy:                healthy,
+		HealthStatus:           status,
+	}
 }

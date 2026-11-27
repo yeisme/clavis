@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -109,5 +110,28 @@ func TestCLIDoctorDiagBackupRestoreAndUninstall(t *testing.T) {
 	}
 	if _, err := os.Stat(dstCfg); err != nil {
 		t.Fatalf("uninstall --dry-run removed config dir: %v", err)
+	}
+
+	// 5. diag profile --no-cpu writes private 0600 pprof files.
+	profileDir := filepath.Join(base, "profiles")
+	out.Reset()
+	if err := Run([]string{"diag", "profile", "--out", profileDir, "--no-cpu", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("diag profile failed: %v stderr=%s", err, errBuf.String())
+	}
+	var profRes diag.ProfileResult
+	if err := json.Unmarshal(out.Bytes(), &profRes); err != nil {
+		t.Fatalf("unmarshal profile result: %v\n%s", err, out.String())
+	}
+	if len(profRes.Files) != 3 {
+		t.Fatalf("expected 3 default pprof files, got %d: %+v", len(profRes.Files), profRes.Files)
+	}
+	for _, pf := range profRes.Files {
+		fi, err := os.Stat(pf.Path)
+		if err != nil || fi.Size() <= 0 {
+			t.Fatalf("profile file %s invalid: err=%v fi=%v", pf.Path, err, fi)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+			t.Fatalf("profile file %s perm = %o, want 600", pf.Path, fi.Mode().Perm())
+		}
 	}
 }

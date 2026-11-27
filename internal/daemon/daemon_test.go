@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yeisme/clavis/internal/telemetry"
 	"github.com/yeisme/clavis/pkg/core/config"
 )
 
@@ -230,4 +231,83 @@ func TestResidentSupervisorActiveSelfHealAndHealthSnapshot(t *testing.T) {
 	if gotLast.TotalKeystrokes != 1 || gotLast.CurrentCharsPerMinute < 10 || gotLast.P50LatencyUs < 200 {
 		t.Fatalf("callback telemetry snapshot missing metrics: %+v", gotLast)
 	}
+}
+
+func TestResidentSupervisorZeroSTWAndMildMemorySelfHeal(t *testing.T) {
+	cfg := config.DefaultDaemonConfig()
+	cfg.WatchdogIntervalMs = 15
+	cfg.IdleCompactSeconds = 0
+	cfg.MaxMemoryMB = 50
+
+	col := NewCollectorForTest()
+	sup := NewResidentSupervisor(cfg)
+	sup.SetTelemetry(col)
+	sup.SetMemoryHealCooldown(200 * time.Millisecond)
+
+	var compactRuns atomic.Int32
+	sup.RegisterCompactionHook(func(ctx context.Context) error {
+		compactRuns.Add(1)
+		return nil
+	})
+
+	var activeTask atomic.Bool
+	sup.SetActiveWorkChecker(activeTask.Load)
+
+	var fakeAllocBytes atomic.Uint64
+	fakeAllocBytes.Store(80 * 1024 * 1024)
+	sup.SetMemorySamplerForTest(func() telemetry.RuntimeSample {
+		alloc := fakeAllocBytes.Load()
+		return telemetry.RuntimeSample{
+			CapturedAt:     time.Now().UTC(),
+			HeapAllocBytes: alloc,
+			SysBytes:       alloc * 2,
+			AllocMB:        float64(alloc) / (1024 * 1024),
+			SysMB:          float64(alloc*2) / (1024 * 1024),
+			NumGoroutine:   12,
+		}
+	})
+
+	// Hold an active user task during the first heal cycle -> compaction still runs,
+	// FreeOSMemory is deferred cleanly, active task stays untouched, and cooldown suppresses immediate re-heal.
+	activeTask.Store(true)
+	sup.Start(context.Background())
+	defer sup.Stop()
+
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) && sup.Snapshot().MemorySelfHealCount < 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sup.Snapshot().MemorySelfHealCount; got != 1 {
+		t.Fatalf("MemorySelfHealCount=%d, want 1", got)
+	}
+	if compactRuns.Load() != 1 {
+		t.Fatalf("compactRuns=%d, want 1", compactRuns.Load())
+	}
+
+	// Within cooldown, another beat must not fire a second memory self-heal.
+	time.Sleep(40 * time.Millisecond)
+	if got := sup.Snapshot().MemorySelfHealCount; got != 1 {
+		t.Fatalf("MemorySelfHealCount increased inside cooldown: %d", got)
+	}
+}
+
+func TestResidentSupervisorKeystrokeRingWrap(t *testing.T) {
+	sup := NewResidentSupervisor(config.DefaultDaemonConfig())
+	for i := 0; i < keystrokeRingCap+500; i++ {
+		sup.RecordKeystroke(int64((i%100+1)*1000), 1)
+	}
+	ss := sup.Snapshot()
+	if ss.TotalKeystrokes != uint64(keystrokeRingCap+500) {
+		t.Fatalf("TotalKeystrokes=%d, want %d", ss.TotalKeystrokes, keystrokeRingCap+500)
+	}
+	if int(ss.CurrentCharsPerMinute) != keystrokeRingCap {
+		t.Fatalf("bounded window CPM=%v, want %d", ss.CurrentCharsPerMinute, keystrokeRingCap)
+	}
+	if ss.P50LatencyUs <= 0 || ss.P99LatencyUs < ss.P50LatencyUs {
+		t.Fatalf("unexpected latency percentiles: %+v", ss)
+	}
+}
+
+func NewCollectorForTest() *telemetry.Collector {
+	return telemetry.NewCollector(telemetry.CollectorOptions{})
 }
