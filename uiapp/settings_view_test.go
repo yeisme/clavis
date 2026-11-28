@@ -34,8 +34,11 @@ func TestSettingsRailSelectsEverySection(t *testing.T) {
 	tt.Frame()
 
 	pages := settingsPages()
-	if len(pages) != 15 {
-		t.Fatalf("settings exposes %d pages, want 15", len(pages))
+	if len(pages) != 14 {
+		t.Fatalf("default settings exposes %d pages, want 14", len(pages))
+	}
+	if enabled := settingsPagesWithSync(true); len(enabled) != 15 {
+		t.Fatalf("sync_gui=true settings exposes %d pages, want 15", len(enabled))
 	}
 	// Guard the assertion below: if HasText matched anything, every check would
 	// pass vacuously.
@@ -145,8 +148,20 @@ func TestSettingsSidebarSearchPerSectionAccuracy(t *testing.T) {
 	if got := matchingKeys("vault"); len(got) != 1 || got[0] != "security" {
 		t.Fatalf("query 'vault' matched %v, want only [security]", got)
 	}
-	if got := matchingKeys("同步"); len(got) != 1 || got[0] != "sync" {
-		t.Fatalf("query '同步' matched %v, want only [sync]", got)
+	if got := matchingKeys("同步"); len(got) != 0 {
+		t.Fatalf("default query '同步' matched %v, want no experimental sync page", got)
+	}
+	cfg.Main.Experimental.SyncGUI = true
+	if got := func() []string {
+		var out []string
+		for _, res := range settingsSearchQuery("同步", cfg) {
+			if res.Kind == searchKindPage {
+				out = append(out, res.PageKey)
+			}
+		}
+		return out
+	}(); len(got) != 1 || got[0] != "sync" {
+		t.Fatalf("sync_gui=true query '同步' matched %v, want only [sync]", got)
 	}
 	if got := matchingKeys("promptrepo"); len(got) != 1 || got[0] != "templates" {
 		t.Fatalf("query 'promptrepo' matched %v, want only [templates]", got)

@@ -330,6 +330,12 @@ func newSyncGUIEnv(t *testing.T, lang i18n.Language, configured bool) *syncGUIEn
 	// run on right after them.
 	t.Setenv("HOME", t.TempDir())
 	ctrl, _, _, _ := newTestController(t, nil)
+	cfg := ctrl.Config()
+	cfg.Main.Experimental.SyncGUI = true
+	if err := ctrl.ConfigStore.SaveMain(cfg.Main); err != nil {
+		t.Fatalf("enable sync_gui: %v", err)
+	}
+	ctrl.SetConfig(ctrl.ConfigStore.Current())
 	fake := newFakeSyncActions(t)
 	status := &fakeSyncStatus{res: host.OperationResult{State: host.StateReady}}
 	if configured {
@@ -455,6 +461,7 @@ func TestSyncPageIsRegisteredAndSearchable(t *testing.T) {
 	defer i18n.SetLanguage(prev)
 	ctrl, _, _, _ := newTestController(t, nil)
 	cfg := ctrl.Config()
+	cfg.Main.Experimental.SyncGUI = true
 
 	meta, ok := settingsPageByKey("sync")
 	if !ok || meta.Group != "system" || meta.Key != "sync" {
@@ -1907,6 +1914,11 @@ func newSyncGUIEnvAt(t *testing.T, lang i18n.Language, configDir string) *syncGU
 	cfgStore := config.NewConfigStore(configDir)
 	if _, err := cfgStore.LoadOrInitialize(); err != nil {
 		t.Fatalf("LoadOrInitialize: %v", err)
+	}
+	cfg := cfgStore.Current()
+	cfg.Main.Experimental.SyncGUI = true
+	if err := cfgStore.SaveMain(cfg.Main); err != nil {
+		t.Fatalf("enable sync_gui after restart: %v", err)
 	}
 	ctrl := NewAppController(Options{
 		ConfigStore:     cfgStore,

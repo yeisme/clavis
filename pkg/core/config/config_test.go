@@ -116,6 +116,31 @@ func TestUnifiedInputSchemas(t *testing.T) {
 	}
 }
 
+func TestExperimentalSyncGUIDefaultAndRoundTrip(t *testing.T) {
+	defaultCfg := config.DefaultMainConfig()
+	if defaultCfg.Experimental.SyncGUI {
+		t.Fatal("sync_gui must be disabled by default")
+	}
+	if strings.Contains(config.DefaultContent(config.FileMain), "sync_gui = true") {
+		t.Fatal("default config.toml enables sync_gui")
+	}
+
+	cfg, err := config.DecodeMainConfig("[experimental]\nsync_gui = true\n")
+	if err != nil {
+		t.Fatalf("DecodeMainConfig experimental: %v", err)
+	}
+	if !cfg.Experimental.SyncGUI {
+		t.Fatal("sync_gui=true was not decoded")
+	}
+	roundTrip, err := config.DecodeMainConfig(cfg.Encode())
+	if err != nil {
+		t.Fatalf("DecodeMainConfig round trip: %v", err)
+	}
+	if !roundTrip.Experimental.SyncGUI {
+		t.Fatal("sync_gui=true was not preserved by Encode")
+	}
+}
+
 func TestClipboardWorkbenchConfigRoundTripAndValidation(t *testing.T) {
 	cfg := config.DefaultMainConfig()
 	if cfg.Clipboard.EnterAction != "paste" ||

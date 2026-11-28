@@ -197,7 +197,7 @@ func OpenDirTransport(ctx context.Context, opts DirTransportOptions) (*DirTransp
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureSafeDir(absSyncDir); err != nil {
+	if err := requireSafeDir(absSyncDir); err != nil {
 		return nil, fmt.Errorf("sync: unsafe sync dir: %w", err)
 	}
 	absPrivateDir, err := filepath.Abs(opts.PrivateDir)
@@ -365,6 +365,28 @@ func (t *DirTransport) StateStore() *SQLiteStateStore {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.stateStore
+}
+
+// RefreshRecoveryMaterial ingests the signed recovery record from the shared
+// directory without running a synchronization pass. It is used when a device
+// was joined with recovery verification deferred and the process was restarted
+// before the code was entered.
+func (t *DirTransport) RefreshRecoveryMaterial(ctx context.Context) error {
+	if t == nil {
+		return coresync.ErrStateStoreNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil || t.store == nil {
+		return coresync.ErrStateStoreNil
+	}
+	return t.ingestRecoveryRecordsLocked()
 }
 
 func (t *DirTransport) SyncDir() string {
@@ -1412,6 +1434,9 @@ func (t *DirTransport) ingestRecoveryRecordsLocked() error {
 		if !ed25519.Verify(pub, coresync.RecoveryWrapCanonical(rec.AccountID, rec.DeviceID, rec.Wrapped), rec.Signature) {
 			continue
 		}
+		if err := t.store.SetRecoverySalt(rec.AccountID, rec.Salt); err != nil {
+			continue
+		}
 		t.client.SetRecoveryMaterial(rec.Salt, rec.Wrapped)
 		_ = t.store.SetRecoveryWrap(rec.AccountID, rec.DeviceID, rec.Wrapped, rec.Signature)
 	}
@@ -1755,6 +1780,21 @@ func ensureSafeDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a real directory", dir)
+	}
+	return nil
+}
+
+// requireSafeDir validates the operator-selected shared root without creating
+// it. A missing root on reopen must remain an actionable error instead of
+// silently producing an empty local directory.
+func requireSafeDir(dir string) error {
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err

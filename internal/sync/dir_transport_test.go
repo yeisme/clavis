@@ -77,6 +77,9 @@ func newDirTestIdentity(t *testing.T) *coresync.DeviceIdentity {
 func TestSyncDirectoryTwoDevicesEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	sharedDir := filepath.Join(t.TempDir(), "shared-sync-dir")
+	if err := os.Mkdir(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	privA := filepath.Join(t.TempDir(), "device-a-private")
 	privB := filepath.Join(t.TempDir(), "device-b-private")
 	privC := filepath.Join(t.TempDir(), "device-c-private")
@@ -310,6 +313,9 @@ func TestDirTransportEnforcesPhase1AllowlistAndSecurityBoundaries(t *testing.T) 
 	ctx := context.Background()
 	sharedDir := filepath.Join(t.TempDir(), "shared")
 	privDir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	tx, err := OpenDirTransport(ctx, DirTransportOptions{
 		SyncDir:     sharedDir,
@@ -369,6 +375,9 @@ func TestDirTransportEnforcesPhase1AllowlistAndSecurityBoundaries(t *testing.T) 
 	sec := newMemorySecretStore()
 	shared2 := filepath.Join(t.TempDir(), "shared2")
 	priv2 := filepath.Join(t.TempDir(), "priv2")
+	if err := os.Mkdir(shared2, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	tx1, err := OpenDirTransport(ctx, DirTransportOptions{SyncDir: shared2, PrivateDir: priv2, AccountID: "acct-r", DeviceID: "dev-r", SecretStore: sec})
 	if err != nil {
 		t.Fatal(err)

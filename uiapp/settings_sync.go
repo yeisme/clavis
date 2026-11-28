@@ -343,10 +343,21 @@ func syncTextField(c *ui.Context, theme *ui.Theme, key, label, placeholder, valu
 // syncTextFieldFocus is syncTextField that can take the keyboard focus when it
 // first appears, for the one field a screen is waiting on.
 func syncTextFieldFocus(c *ui.Context, theme *ui.Theme, key, label, placeholder, value string, maxLen int, mono bool, issue, hint string, autoFocus bool) (string, bool) {
+	return syncTextFieldFocusMode(c, theme, key, label, placeholder, value, maxLen, mono, issue, hint, autoFocus, false)
+}
+
+func syncPasswordField(c *ui.Context, theme *ui.Theme, key, label, placeholder, value string, maxLen int, mono bool, issue, hint string) (string, bool) {
+	return syncTextFieldFocusMode(c, theme, key, label, placeholder, value, maxLen, mono, issue, hint, false, true)
+}
+
+func syncTextFieldFocusMode(c *ui.Context, theme *ui.Theme, key, label, placeholder, value string, maxLen int, mono bool, issue, hint string, autoFocus, password bool) (string, bool) {
 	changed := false
 	ui.Column(c).Key("sync-field:" + key).FillWidth().Gap(space2).Children(func() {
 		name := ui.Text(c, label).FontSize(typeMeta).FontWeight(500).TextColor(theme.Text).SingleLine()
 		in := ui.TextInput(c.Key("sync-input:"+key), &value).Label(label).Placeholder(placeholder).MaxLength(maxLen).FillWidth()
+		if password {
+			in.Password()
+		}
 		if mono {
 			in.Font(syncMonoFamily)
 		}
@@ -713,7 +724,7 @@ func (a *AppController) renderSyncRecoveryCard(c *ui.Context, theme *ui.Theme, s
 		}
 		typed := view.recovery.verify
 		issue := syncCodeIssueText(typed, validateSyncRecoveryCode(typed), syncRecoveryCodeLen)
-		if v, changed := syncTextField(c, theme, "recovery-verify", i18n.T("settings.sync.recovery.verify.label"), "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", typed, syncRecoveryCodeLen*2, true, issue, ""); changed {
+		if v, changed := syncPasswordField(c, theme, "recovery-verify", i18n.T("settings.sync.recovery.verify.label"), "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX", typed, syncRecoveryCodeLen*2, true, issue, ""); changed {
 			a.syncRecoverySetField("verify", v)
 		}
 		renderSyncError(c, theme, "sync-recovery-error", lane.err)
@@ -933,6 +944,7 @@ func renderSyncScopeRows(c *ui.Context, theme *ui.Theme, allowed []coresync.Data
 			ui.Row(c).Key("sync-scope:" + string(class)).FillWidth().Gap(space8).AlignItems(ui.Center).Children(func() {
 				renderSemanticIcon(c, "checkmark", IconSize16, theme.Success)
 				ui.Text(c, syncClassLabel(class)).FontSize(typeBody).TextColor(theme.Text).SingleLine().Grow(1)
+				kitStatusPill(c, theme, i18n.T("settings.sync.scope.available"), chipNeutral)
 			})
 		}
 		for _, class := range []coresync.DataClass{coresync.Passwords, coresync.KeyManager} {

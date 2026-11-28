@@ -183,7 +183,7 @@ func settingsSearchQuery(query string, cfg config.ClavisConfig) []settingsSearch
 	var out []settingsSearchResult
 
 	// 1. Pages
-	for _, p := range settingsPages() {
+	for _, p := range settingsPagesForConfig(cfg) {
 		gLabel := settingsGroupLabel(p.Group)
 		hay := strings.Join([]string{gLabel, i18n.Bilingual("settings.group." + p.Group), p.Label, p.Hint, p.Key, settingsPageKeywords(p.Key)}, " ")
 		if settingsSearchMatchesTokens(hay, qTrim) {

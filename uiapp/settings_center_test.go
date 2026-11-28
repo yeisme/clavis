@@ -35,8 +35,11 @@ func openSettingsSection(t *testing.T, tt *ui.Tester, label string) {
 
 func TestSettingsNavigationHasFiveGroupsAndSecondaryPages(t *testing.T) {
 	pages := settingsPages()
-	if len(pages) != 15 {
-		t.Fatalf("settings navigation exposes %d pages, want 15", len(pages))
+	if len(pages) != 14 {
+		t.Fatalf("default settings navigation exposes %d pages, want 14", len(pages))
+	}
+	if enabled := settingsPagesWithSync(true); len(enabled) != 15 {
+		t.Fatalf("sync_gui=true settings navigation exposes %d pages, want 15", len(enabled))
 	}
 	seenKeys := map[string]bool{}
 	seenGroups := map[string]bool{}

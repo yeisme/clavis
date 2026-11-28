@@ -346,12 +346,6 @@ func initDesktopSyncStatus(ctx context.Context, userDataDir string) (*internalsy
 		}
 	}
 	syncDir := strings.TrimSpace(os.Getenv("CLAVIS_SYNC_DIR"))
-	if syncDir == "" {
-		candidate := filepath.Join(userDataDir, "sync-dir")
-		if info, statErr := os.Lstat(candidate); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			syncDir = candidate
-		}
-	}
 	return stateStore, internalsync.NewDirStatusReader(stateStore, syncDir)
 }
 
@@ -741,7 +735,7 @@ func (a *desktopApp) start() {
 	// Same directory as the status reader above, so the status card sees what
 	// the Sync page's actions change. Device keys live in the 0600 file store.
 	var syncActions *desktopSyncActions
-	if dataDir != "" {
+	if dataDir != "" && cfg.Main.Experimental.SyncGUI {
 		syncActions = newDesktopSyncActions(dataDir, fileStore, defaultDesktopSyncDir(dataDir), nil)
 		controller.SetSyncActions(syncActions)
 	}

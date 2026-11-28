@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,6 +17,9 @@ import (
 func TestSyncServiceLifecycleAndSafeSnapshots(t *testing.T) {
 	ctx := context.Background()
 	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	privateA := filepath.Join(t.TempDir(), "a")
 	secretA := newMemorySecretStore()
 	secretB := newMemorySecretStore()

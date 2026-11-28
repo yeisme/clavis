@@ -32,8 +32,10 @@ func settingsGroups() []settingsGroupMeta {
 	}
 }
 
-// settingsPages returns the single canonical ordered list of Settings pages.
-func settingsPages() []settingsPageMeta {
+// settingsPageCatalog is the complete page metadata. The Sync page remains
+// addressable directly so the Management Hub can open its read-only card even
+// while the experimental wizard is disabled.
+func settingsPageCatalog() []settingsPageMeta {
 	return []settingsPageMeta{
 		{Key: "triggers", Group: "input", Label: i18n.T("settings.section.general"), Icon: "bolt", Hint: i18n.T("settings.section.general.hint")},
 		{Key: "ime-keymap", Group: "input", Label: i18n.T("settings.section.ime"), Icon: "keyboard", Hint: i18n.T("settings.section.ime.hint")},
@@ -53,12 +55,36 @@ func settingsPages() []settingsPageMeta {
 	}
 }
 
+// settingsPages returns the default navigation list. Sync is opt-in and is
+// omitted from the rail until experimental.sync_gui is enabled.
+func settingsPages() []settingsPageMeta {
+	return settingsPagesWithSync(false)
+}
+
+func settingsPagesWithSync(syncGUI bool) []settingsPageMeta {
+	pages := settingsPageCatalog()
+	if syncGUI {
+		return pages
+	}
+	out := make([]settingsPageMeta, 0, len(pages)-1)
+	for _, page := range pages {
+		if page.Key != "sync" {
+			out = append(out, page)
+		}
+	}
+	return out
+}
+
+func settingsPagesForConfig(cfg config.ClavisConfig) []settingsPageMeta {
+	return settingsPagesWithSync(cfg.Main.Experimental.SyncGUI)
+}
+
 func settingsPageByKey(key string) (settingsPageMeta, bool) {
 	resolved, ok := resolveSettingsPageKey(key)
 	if !ok {
 		return settingsPageMeta{}, false
 	}
-	for _, p := range settingsPages() {
+	for _, p := range settingsPageCatalog() {
 		if p.Key == resolved {
 			return p, true
 		}
@@ -76,7 +102,7 @@ func settingsGroupLabel(groupKey string) string {
 }
 
 func settingsFirstPageInGroup(groupKey string) (string, bool) {
-	for _, p := range settingsPages() {
+	for _, p := range settingsPageCatalog() {
 		if p.Group == groupKey {
 			return p.Key, true
 		}
@@ -96,7 +122,7 @@ func resolveSettingsPageKey(raw string) (string, bool) {
 	case "vault":
 		return "security", true
 	}
-	for _, p := range settingsPages() {
+	for _, p := range settingsPageCatalog() {
 		if p.Key == k {
 			return p.Key, true
 		}

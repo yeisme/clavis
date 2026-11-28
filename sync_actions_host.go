@@ -105,16 +105,14 @@ func newDesktopSyncActions(privateDir string, store coresync.SecretStore, defaul
 	}
 }
 
-// defaultDesktopSyncDir is the shared folder offered when nothing else is
-// known: CLAVIS_SYNC_DIR when set, else <userDataDir>/sync-dir.
+// defaultDesktopSyncDir returns only an explicit operator-provided folder.
+// Clavis never invents a local shared directory beside its private data.
 func defaultDesktopSyncDir(userDataDir string) string {
+	_ = userDataDir
 	if dir := strings.TrimSpace(os.Getenv("CLAVIS_SYNC_DIR")); dir != "" {
 		return dir
 	}
-	if strings.TrimSpace(userDataDir) == "" {
-		return ""
-	}
-	return filepath.Join(userDataDir, "sync-dir")
+	return ""
 }
 
 // Close releases the transport. It waits briefly for in-flight work and makes
@@ -515,6 +513,9 @@ func (a *desktopSyncActions) VerifyRecoveryCode(ctx context.Context, code string
 	defer a.release()
 	tx, _, err := a.configuredTxLocked(ctx)
 	if err != nil {
+		return err
+	}
+	if err := tx.RefreshRecoveryMaterial(ctx); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

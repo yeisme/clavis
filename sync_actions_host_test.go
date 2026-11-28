@@ -144,7 +144,7 @@ func newSyncTestDevice(t *testing.T, base, name string, store coresync.SecretSto
 		store:   store,
 		clock:   newSyncTestClock(),
 	}
-	d.actions = newDesktopSyncActions(d.private, store, filepath.Join(base, "default-sync-dir"), d.clock.Now)
+	d.actions = newDesktopSyncActions(d.private, store, "", d.clock.Now)
 	d.actions.homeDir = func() (string, error) { return base, nil }
 	d.actions.hostname = func() (string, error) { return "Test Host " + name + ".local", nil }
 	t.Cleanup(func() { _ = d.actions.Close() })
@@ -206,6 +206,9 @@ func setUpTwoDevices(t *testing.T) (a, b *syncTestDevice, shared, recoveryCode s
 	ctx := context.Background()
 	base := syncTestBase(t)
 	shared = filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	a = newSyncTestDevice(t, base, "a", newMemSyncSecrets())
 	b = newSyncTestDevice(t, base, "b", newMemSyncSecrets())
 	code, err := a.actions.Bootstrap(ctx, uiapp.SyncSetupRequest{SyncDir: shared, Account: "acct", Device: "dev-a"})
@@ -223,6 +226,9 @@ func TestDesktopSyncActionsTwoDeviceLifecycle(t *testing.T) {
 	ctx := context.Background()
 	base := syncTestBase(t)
 	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	a := newSyncTestDevice(t, base, "a", newMemSyncSecrets())
 	b := newSyncTestDevice(t, base, "b", newMemSyncSecrets())
 
@@ -572,18 +578,27 @@ func TestDesktopSyncActionsJoinWithoutRecoveryCodeLeavesItPending(t *testing.T) 
 	if _, ready, _, exists, err := internalsync.InspectStateFileReadOnly(ctx, filepath.Join(b.private, syncStateFile)); err != nil || !exists || ready {
 		t.Fatalf("state after joining without a code: ready=%v exists=%v err=%v; want joined, recovery pending", ready, exists, err)
 	}
-	if err := b.actions.VerifyRecoveryCode(ctx, code); err != nil {
-		t.Fatalf("VerifyRecoveryCode after joining: %v", err)
+
+	// A device may be joined while its recovery code is unavailable. The
+	// pending recovery material must survive a process restart so the correct
+	// code can still verify the device later.
+	if err := b.actions.Close(); err != nil {
+		t.Fatalf("Close before pending-recovery restart: %v", err)
+	}
+	restartedPending := newDesktopSyncActions(b.private, b.store, "", b.clock.Now)
+	t.Cleanup(func() { _ = restartedPending.Close() })
+	if err := restartedPending.VerifyRecoveryCode(ctx, code); err != nil {
+		t.Fatalf("VerifyRecoveryCode after pending-recovery restart: %v", err)
 	}
 	if _, ready, _, _, err := internalsync.InspectStateFileReadOnly(ctx, filepath.Join(b.private, syncStateFile)); err != nil || !ready {
 		t.Fatalf("recovery not confirmed after verify: ready=%v err=%v", ready, err)
 	}
+	if err := restartedPending.Close(); err != nil {
+		t.Fatalf("Close after pending-recovery verify: %v", err)
+	}
 
 	// A joined device survives a restart: same private folder and keystore, a new
 	// adapter, no wizard.
-	if err := b.actions.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
 	restarted := newDesktopSyncActions(b.private, b.store, "", nil)
 	t.Cleanup(func() { _ = restarted.Close() })
 	if devs, err := restarted.Devices(ctx); err != nil || len(devs) != 2 || !devs[0].Self || devs[0].ID != "dev-b" {
@@ -598,6 +613,9 @@ func TestDesktopSyncActionsRestartRecoversConfiguredDevice(t *testing.T) {
 	ctx := context.Background()
 	base := syncTestBase(t)
 	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	keys := filepath.Join(base, "keys", "ai-keys.toml")
 	if err := os.MkdirAll(filepath.Dir(keys), 0o700); err != nil {
 		t.Fatal(err)
@@ -669,6 +687,33 @@ func TestDesktopSyncActionsRestartRecoversConfiguredDevice(t *testing.T) {
 		if err := call(); !errors.Is(err, uiapp.ErrSyncNotConfigured) {
 			t.Errorf("%s on an unconfigured install err = %v, want ErrSyncNotConfigured", name, err)
 		}
+	}
+}
+
+func TestDesktopSyncActionsRestartMissingSharedDirFailsWithoutCreating(t *testing.T) {
+	ctx := context.Background()
+	base := syncTestBase(t)
+	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dev := newSyncTestDevice(t, base, "a", newMemSyncSecrets())
+	if _, err := dev.actions.Bootstrap(ctx, uiapp.SyncSetupRequest{SyncDir: shared, Account: "acct", Device: "dev-a"}); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if err := dev.actions.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := os.RemoveAll(shared); err != nil {
+		t.Fatalf("remove shared directory: %v", err)
+	}
+	restarted := newDesktopSyncActions(dev.private, dev.store, "", nil)
+	t.Cleanup(func() { _ = restarted.Close() })
+	if _, err := restarted.Devices(ctx); !errors.Is(err, uiapp.ErrSyncDirInvalid) {
+		t.Fatalf("Devices after removing shared directory = %v, want ErrSyncDirInvalid", err)
+	}
+	if _, err := os.Stat(shared); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing shared directory was recreated, stat err = %v", err)
 	}
 }
 
@@ -770,7 +815,7 @@ func TestDesktopSyncActionsDefaultsSuggestExistingCloudFoldersOnly(t *testing.T)
 	t.Setenv("CLAVIS_SYNC_DIR", "")
 
 	got := dev.actions.Defaults(context.Background())
-	if got.Account != "clavis" || got.Device != "Test Host a.local" || got.SyncDir != filepath.Join(base, "default-sync-dir") || len(got.SuggestedDirs) != 0 {
+	if got.Account != "clavis" || got.Device != "Test Host a.local" || got.SyncDir != "" || len(got.SuggestedDirs) != 0 {
 		t.Fatalf("Defaults with no cloud folders = %+v", got)
 	}
 
@@ -793,7 +838,7 @@ func TestDesktopSyncActionsDefaultsSuggestExistingCloudFoldersOnly(t *testing.T)
 		}
 	}
 
-	if got := defaultDesktopSyncDir(base); got != filepath.Join(base, "sync-dir") {
+	if got := defaultDesktopSyncDir(base); got != "" {
 		t.Fatalf("defaultDesktopSyncDir = %q", got)
 	}
 	if got := defaultDesktopSyncDir(""); got != "" {
@@ -1005,6 +1050,9 @@ func TestDesktopSyncActionsStatusReaderCoexistsWithSyncRuns(t *testing.T) {
 	ctx := context.Background()
 	base := syncTestBase(t)
 	dev := newSyncTestDevice(t, base, "a", newMemSyncSecrets())
+	if err := os.Mkdir(filepath.Join(base, "shared"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	statusStore, err := internalsync.OpenSQLiteStateStore(ctx, filepath.Join(dev.private, syncStateFile))
 	if err != nil {
 		t.Fatal(err)
@@ -1401,6 +1449,9 @@ func TestDesktopSyncActionsBootstrapIsNotCutShortByItsContext(t *testing.T) {
 	base := syncTestBase(t)
 	dev := newSyncTestDevice(t, base, "a", newMemSyncSecrets())
 	shared := filepath.Join(base, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

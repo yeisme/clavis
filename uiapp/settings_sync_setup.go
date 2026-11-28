@@ -227,7 +227,7 @@ func (a *AppController) renderSyncStepAccept(c *ui.Context, theme *ui.Theme, svc
 		w.authorizer, syncFingerprintLen*2, true, syncFingerprintIssueText(w.authorizer, fingerprintIssue), ""); changed {
 		a.syncWizardSetField("authorizer", v)
 	}
-	if v, changed := syncTextField(c, theme, "recovery-in", i18n.T("settings.sync.accept.recovery"), "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+	if v, changed := syncPasswordField(c, theme, "recovery-in", i18n.T("settings.sync.accept.recovery"), "XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
 		w.recoveryIn, syncRecoveryCodeLen*2, true, syncCodeIssueText(w.recoveryIn, recoveryIssue, syncRecoveryCodeLen), i18n.T("settings.sync.accept.recovery.hint")); changed {
 		a.syncWizardSetField("recovery_in", v)
 	}
