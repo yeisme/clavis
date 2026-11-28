@@ -21,6 +21,7 @@ var allowedFacets = map[string]bool{
 	"rights":   true,
 	"env":      true,
 	"locale":   true,
+	"pocket":   true,
 }
 
 // ParseFilterQuery splits raw into structured filter predicates and remaining

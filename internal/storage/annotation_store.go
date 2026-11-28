@@ -19,6 +19,7 @@ const (
 	AnnotationKindAgentSession = "agent_session"
 	AnnotationKindClipboard    = "clipboard"
 	AnnotationKindTemplate     = "template"
+	AnnotationKindAsset        = "asset"
 	AnnotationKindVaultRef     = "vault_ref"
 	AnnotationKindQuickJump    = "quickjump"
 

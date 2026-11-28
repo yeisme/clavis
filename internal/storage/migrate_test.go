@@ -29,7 +29,7 @@ func TestMigrateAppFreshDB(t *testing.T) {
 	if report.Kind != DBKindApp || report.From != 0 || report.To != AppSchemaVersion || report.ReadOnly {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	if len(report.Applied) != 5 || report.Applied[0] != "app:v0->v1" || report.Applied[1] != "app:v1->v2" || report.Applied[2] != "app:v2->v3" || report.Applied[3] != "app:v3->v4" || report.Applied[4] != "app:v4->v5" {
+	if len(report.Applied) != 6 || report.Applied[0] != "app:v0->v1" || report.Applied[1] != "app:v1->v2" || report.Applied[2] != "app:v2->v3" || report.Applied[3] != "app:v3->v4" || report.Applied[4] != "app:v4->v5" || report.Applied[5] != "app:v5->v6" {
 		t.Fatalf("unexpected applied steps: %v", report.Applied)
 	}
 	if report.BackupPath != "" || report.ManifestPath != "" {
@@ -94,7 +94,7 @@ func TestMigrateAppV3ToV4CopyCountAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate v3->v5 failed: %v", err)
 	}
-	if report.From != 3 || report.To != AppSchemaVersion || len(report.Applied) != 2 || report.Applied[0] != "app:v3->v4" || report.Applied[1] != "app:v4->v5" {
+	if report.From != 3 || report.To != AppSchemaVersion || len(report.Applied) != 3 || report.Applied[0] != "app:v3->v4" || report.Applied[1] != "app:v4->v5" || report.Applied[2] != "app:v5->v6" {
 		t.Fatalf("unexpected v3->v%d report: %+v", AppSchemaVersion, report)
 	}
 	rows, err := db.Query(ctx, `SELECT copy_count FROM clipboard_items WHERE id='v3-item'`)
@@ -229,7 +229,7 @@ func TestMigrateAppV1ToV2AndIdempotentRerun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("v1->v%d Migrate: %v", AppSchemaVersion, err)
 	}
-	if first.From != 1 || first.To != AppSchemaVersion || len(first.Applied) != 4 || first.Applied[0] != "app:v1->v2" || first.Applied[1] != "app:v2->v3" || first.Applied[2] != "app:v3->v4" || first.Applied[3] != "app:v4->v5" {
+	if first.From != 1 || first.To != AppSchemaVersion || len(first.Applied) != 5 || first.Applied[0] != "app:v1->v2" || first.Applied[1] != "app:v2->v3" || first.Applied[2] != "app:v3->v4" || first.Applied[3] != "app:v4->v5" || first.Applied[4] != "app:v5->v6" {
 		t.Fatalf("unexpected v1->v%d report: %+v", AppSchemaVersion, first)
 	}
 	wantBackup := fmt.Sprintf("%s.pre-migrate-v1-to-v%d.bak", dbPath, AppSchemaVersion)
@@ -617,7 +617,7 @@ func TestMigrateAppV2ToV3AndIdempotentRerun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("v2->v3 Migrate: %v", err)
 	}
-	if first.From != 2 || first.To != AppSchemaVersion || len(first.Applied) != 3 || first.Applied[0] != "app:v2->v3" || first.Applied[1] != "app:v3->v4" || first.Applied[2] != "app:v4->v5" {
+	if first.From != 2 || first.To != AppSchemaVersion || len(first.Applied) != 4 || first.Applied[0] != "app:v2->v3" || first.Applied[1] != "app:v3->v4" || first.Applied[2] != "app:v4->v5" || first.Applied[3] != "app:v5->v6" {
 		t.Fatalf("unexpected v2->v%d report: %+v", AppSchemaVersion, first)
 	}
 	wantV2Backup := fmt.Sprintf("%s.pre-migrate-v2-to-v%d.bak", dbPath, AppSchemaVersion)
@@ -960,13 +960,13 @@ func TestMigrateAppV4ToV5AndFailpointRollback(t *testing.T) {
 		}
 		report, err := Migrate(ctx, db, DBKindApp, MigrationOptions{AllowCreate: true})
 		if err != nil {
-			t.Fatalf("Migrate v4->v5: %v", err)
+			t.Fatalf("Migrate v4->v%d: %v", AppSchemaVersion, err)
 		}
-		if report.From != 4 || report.To != 5 || len(report.Applied) != 1 || report.Applied[0] != "app:v4->v5" {
+		if report.From != 4 || report.To != AppSchemaVersion || len(report.Applied) != 2 || report.Applied[0] != "app:v4->v5" || report.Applied[1] != "app:v5->v6" {
 			t.Fatalf("unexpected report: %+v", report)
 		}
 		if err := ValidateSchema(ctx, db, DBKindApp, AppSchemaVersion); err != nil {
-			t.Fatalf("ValidateSchema v5: %v", err)
+			t.Fatalf("ValidateSchema v%d: %v", AppSchemaVersion, err)
 		}
 		trigramSupported := SupportsFTS5Trigram(ctx, db)
 		t.Logf("SQLite FTS5 trigram supported = %v", trigramSupported)
