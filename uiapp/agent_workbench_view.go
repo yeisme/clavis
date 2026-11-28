@@ -115,6 +115,11 @@ func agentOneLineConclusion(s agentsession.Session) string {
 }
 
 func agentLaneSymbolAndLabel(s agentsession.Session) (string, chipTone) {
+	if agentStatusUnknown(s) {
+		// A Herdr pane whose status could not be mapped is not idle: say so, the
+		// same way the send confirmation and Quick Jump do.
+		return i18n.T("agent.status.unknown"), chipNeutral
+	}
 	zh := i18n.IsChinese()
 	switch classifyAgentSessionLane(s) {
 	case agentLaneApproval:

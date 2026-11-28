@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
 
 type mockHerdrSourceExec struct {
+	mu        sync.Mutex
 	lookErr   error
 	lookPath  string
 	wsOut     []byte
@@ -32,7 +34,9 @@ func (m *mockHerdrSourceExec) LookPath(string) (string, error) {
 }
 
 func (m *mockHerdrSourceExec) Output(_ context.Context, _ string, args ...string) ([]byte, error) {
+	m.mu.Lock()
 	m.calls = append(m.calls, append([]string(nil), args...))
+	m.mu.Unlock()
 	if len(args) >= 2 && args[0] == "workspace" && args[1] == "list" {
 		return m.wsOut, m.wsErr
 	}
@@ -102,8 +106,8 @@ func TestHerdrClientReadOutputAndDiscovery(t *testing.T) {
 		agentsOut: []byte(`[{"agent":"codex","agent_status":"blocked","cwd":"/work/clavis","pane_id":"w4:p2","display_agent":"codex · clavis","workspace_id":"w4"}]`),
 	}
 	sessions, diags := discoverHerdr(context.Background(), Options{HerdrExecutor: graceful, Now: time.Now})
-	if len(diags) != 0 || len(sessions) != 1 || !sessions[0].PendingReview || sessions[0].WorkspaceLabel != "clavis" {
-		t.Fatalf("expected fallback CWD workspace label & waiting pending review, got sessions=%+v diags=%+v", sessions, diags)
+	if len(diags) != 1 || diags[0].Provider != "herdr.workspace" || len(sessions) != 1 || !sessions[0].PendingReview || sessions[0].WorkspaceLabel != "clavis" {
+		t.Fatalf("expected fallback CWD workspace label, waiting pending review, and workspace diagnostic, got sessions=%+v diags=%+v", sessions, diags)
 	}
 }
 
@@ -192,5 +196,29 @@ func TestHerdrHelpersAndSanitizationEdges(t *testing.T) {
 	diag := SanitizeDiagnosticText("err ```big\ncode\n``` " + strings.Repeat("x", 150))
 	if strings.Contains(diag, "big") || !strings.Contains(diag, "[code]") || len([]rune(diag)) > 120 {
 		t.Fatalf("SanitizeDiagnosticText failed: len=%d %q", len([]rune(diag)), diag)
+	}
+}
+
+func TestHerdrMetadataAliasesAndReadBounds(t *testing.T) {
+	items, err := parseHerdrAgents([]byte(`[{"agent":"codex","status":"awaiting-human","workspace_name":"clavis","workspace_path":"/Users/alice/work/clavis","pane_title_stripped":"Review","currentAction":"approve change","result":"Needs approval","lastMessage":"waiting","last_activity_at":"2026-11-28T01:02:03Z","pendingReview":true,"awaitingHuman":true,"session":{"value":"sess-42","kind":"codex"}}]`))
+	if err != nil || len(items) != 1 {
+		t.Fatalf("parseHerdrAgents aliases failed: items=%+v err=%v", items, err)
+	}
+	session := sessionFromHerdrAgent(items[0], map[string]string{}, time.Date(2026, 11, 28, 2, 0, 0, 0, time.UTC))
+	if session.Status != StatusWaiting || !session.PendingReview || !session.AwaitingHuman || session.CurrentAction == "" || session.ResultLine == "" || session.PaneTitle != "Review" {
+		t.Fatalf("metadata mapping incomplete: %+v", session)
+	}
+	if session.LastActivityAt.IsZero() || session.AgentSessionKind != "codex" {
+		t.Fatalf("activity/session metadata missing: %+v", session)
+	}
+
+	readExec := &mockHerdrSourceExec{readOut: []byte(strings.Repeat("line\n", 240))}
+	client := NewHerdrClientWithExecutor(readExec)
+	output, result, err := client.ReadOutput(context.Background(), "w4:p1", 200)
+	if err != nil || result.State != "ready" || len(strings.Split(output, "\n")) > 180 {
+		t.Fatalf("read output exceeded bounds: state=%+v lines=%d err=%v", result, len(strings.Split(output, "\n")), err)
+	}
+	if _, result, err := client.ReadOutput(context.Background(), "w4:p1\n--format", 20); err == nil || result.Code != "invalid_target" {
+		t.Fatalf("unsafe read target was not rejected: result=%+v err=%v", result, err)
 	}
 }

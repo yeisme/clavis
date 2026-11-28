@@ -1,6 +1,8 @@
 package engine_test
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/yeisme/clavis/pkg/core/config"
@@ -53,5 +55,40 @@ func TestQuickJumpHashAndFullwidthRouting(t *testing.T) {
 	portItems := sm.State().OmniboxItems
 	if len(portItems) == 0 || portItems[0].QuickJump == nil || portItems[0].QuickJump.Target != "http://127.0.0.1:8080" {
 		t.Fatalf("expected port jump item, got %+v", portItems)
+	}
+}
+
+func TestQuickJumpDeduplicatesLivePortsAndExpandsHome(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.QuickJump.Bookmarks = []config.QuickJumpBookmark{
+		{ID: "docs", Name: "Docs", Kind: config.QuickJumpDir, Target: "~/workspace/clavis", Favorite: true},
+		{ID: "search", Name: "Search", Kind: config.QuickJumpURL, Target: "https://example.com/?q={query}"},
+	}
+	state := engine.State{
+		QuickJumpTargets: []engine.QuickJumpTarget{
+			{ID: "pane-a", Kind: "agent", Title: "Coder", Target: "w4:p1"},
+			{ID: "pane-a-refresh", Kind: "agent", Title: "Coder refreshed", Target: "w4:p1"},
+		},
+		ListeningPorts: []engine.PortEntry{
+			{Port: 8080, PID: 1, Process: "go"},
+			{Port: 8080, PID: 2, Process: "vite", Command: "npm run dev"},
+		},
+	}
+	items := engine.BuildQuickJumpItems(state, cfg, "")
+	if len(items) != 4 {
+		t.Fatalf("expected duplicate live/port rows collapsed, got %d items: %+v", len(items), items)
+	}
+	if items[0].QuickJump == nil || !strings.HasPrefix(items[0].QuickJump.Target, os.Getenv("HOME")) {
+		t.Fatalf("favorite tilde bookmark should rank first and expand home: %+v", items[0])
+	}
+	for _, item := range items {
+		if item.Port == 8080 && (item.PortProcess != "vite" || item.Subtitle != "http://127.0.0.1:8080 · npm run dev") {
+			t.Fatalf("expected richer duplicate port row, got %+v", item)
+		}
+	}
+
+	queryItems := engine.BuildQuickJumpItems(state, cfg, "search hello world")
+	if len(queryItems) == 0 || queryItems[0].QuickJump == nil || queryItems[0].QuickJump.Target != "https://example.com/?q=hello+world" {
+		t.Fatalf("template query expansion failed: %+v", queryItems)
 	}
 }

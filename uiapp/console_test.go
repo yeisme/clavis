@@ -20,6 +20,11 @@ import (
 
 func newConsoleTestController(t *testing.T) (*AppController, *storage.DBPool, *automation.AuditLog, string) {
 	t.Helper()
+	// The controller discovers agent sessions in the background as soon as it is
+	// built. Without these two lines that discovery runs the real `herdr` CLI and
+	// reads ~/.codex of whoever runs the tests: slow, machine-dependent, and able
+	// to overwrite a fixture a test installed a moment earlier.
+	t.Setenv("HOME", t.TempDir())
 	base := t.TempDir()
 	cfgDir := filepath.Join(base, "cfg")
 	dataDir := filepath.Join(base, "data")
@@ -56,6 +61,7 @@ func newConsoleTestController(t *testing.T) (*AppController, *storage.DBPool, *a
 		Telemetry:      collector,
 		CaptureAssets:  assets,
 		AuditLog:       audit,
+		HerdrExecutor:  disabledHerdrExecutor{},
 		DaemonHealthProvider: func() ConsoleDaemonHealth {
 			return ConsoleDaemonHealth{
 				HealthStatus:   "healthy",

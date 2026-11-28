@@ -740,7 +740,15 @@ func (a *AppController) renderOmniboxView(
 			return
 		}
 		if a.ActiveHubSurface() != HubSurfaceNone {
+			if a.HasConsoleConfirm() {
+				a.CancelConsoleConfirm() // the first Esc cancels the confirmation, the next one leaves the hub
+				return
+			}
 			a.CloseHubSurface()
+			a.uiState.searchHandle.RequestFocus(c)
+			return
+		}
+		if current.OmniboxTab == config.TabAgent && a.disarmAgentConfirms() {
 			a.uiState.searchHandle.RequestFocus(c)
 			return
 		}
@@ -863,6 +871,19 @@ func (a *AppController) renderOmniboxView(
 			a.refreshActiveHubSources()
 		})
 	}
+	if a.ActiveHubSurface() == HubSurfaceManage {
+		// The Console's tab chords: the hub replaces the search field, so no
+		// focused field receives ⇧Tab or ⌥1–5 and they are window shortcuts.
+		c.OnWindowShortcut(ui.Shift, ui.KeyTab, func() {
+			a.handleOmniboxKey(ui.KeyTab, ui.Shift, a.currentOmniboxState(state))
+		})
+		for _, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5} {
+			key := key
+			c.OnWindowShortcut(ui.Alt, key, func() {
+				a.handleOmniboxKey(key, ui.Alt, a.currentOmniboxState(state))
+			})
+		}
+	}
 	// Cmd+←/→ switch tabs from anywhere in the panel (spec §3.1). The
 	// focused search field takes them first, as the arrows edit; here they
 	// reach a list or footer that has the focus. An IME preedit keeps them.
@@ -897,10 +918,17 @@ func (a *AppController) renderOmniboxView(
 			}
 			ui.Divider(c)
 			ui.Row(c).FillWidth().Gap(space8).AlignItems(ui.Center).Children(func() {
-				renderFooterHints(c, theme, []footerHint{
+				hints := []footerHint{
 					{keys: modPrefix() + "R", caption: pickLang(i18n.IsChinese(), "刷新", "Refresh")},
-					{keys: "esc", caption: pickLang(i18n.IsChinese(), "返回列表", "Back")},
-				})
+					{keys: "esc", caption: pickLang(i18n.IsChinese(), "返回列表", "Back"), drop: 1},
+				}
+				if hub == HubSurfaceManage {
+					// The chords that drive the Console tab strip (consoleChordTab).
+					hints = append(hints,
+						footerHint{keys: shiftTabLabel(), caption: i18n.T("omnibox.footer.switch_tab"), drop: 2},
+						footerHint{keys: altPrefix() + "1–5", caption: i18n.T("console.hint.jump"), drop: 3})
+				}
+				renderFooterHints(c, theme, fitFooterHints(c, hints, omniboxFooterRoom(c)))
 				ui.Spacer(c)
 				a.renderOmniboxHubToggles(c, theme)
 			})
@@ -1890,6 +1918,11 @@ func (a *AppController) omniboxPagingTarget(key ui.Key, mods ui.Modifiers, selec
 }
 
 func (a *AppController) handleOmniboxKey(key ui.Key, mods ui.Modifiers, state engine.State) bool {
+	if hub := a.ActiveHubSurface(); hub != HubSurfaceNone {
+		if handled, pass := a.handleHubKey(hub, key, mods); !pass {
+			return handled
+		}
+	}
 	vis := a.visibleOmniboxItems(state)
 
 	if state.OmniboxTab == config.TabAgent {

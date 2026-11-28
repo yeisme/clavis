@@ -300,6 +300,7 @@ func TestAgentManageControlsIsolateStatePerSession(t *testing.T) {
 	csA.promptOpen = true
 	csA.promptDraft = "delete temp cache on A"
 	csA.confirmArmed = true
+	csA.armedAt = agentClock() // an armed confirmation is timestamped; without it, it would read as expired
 	csA.renameOpen = true
 	csA.renameDraft = "renamed-a"
 	csA.statusMsg = "session-a-warning"

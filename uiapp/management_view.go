@@ -109,60 +109,16 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 	zh := i18n.IsChinese()
 
 	ui.Column(c).Key("management-hub-view").Label("management-hub-view").FillWidth().Grow(1).MinHeight(0).Gap(space8).Children(func() {
-		// Header strip: Back + inline Console tabs + Pop Out + Refresh + Full Settings.
-		ui.Row(c).FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
-			backLbl := pickLang(zh, "返回", "Back")
-			backBtn := ui.ButtonBase(c).Key("manage-back").Label(backLbl).
-				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
-			backBtn.Children(func() {
-				ui.Row(c).Gap(space4).AlignItems(ui.Center).Children(func() {
-					renderSemanticIcon(c, "chevron.left", typeMicro, secondaryInk(theme))
-					ui.Text(c, backLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
-				})
-			})
-			if backBtn.Clicked() {
-				a.CloseHubSurface()
-			}
-
-			a.renderConsoleInlineTabs(c, theme)
-			ui.Spacer(c)
-
-			popLbl := i18n.T("console.pop_out")
-			popBtn := ui.ButtonBase(c).Key("manage-console-popout").Label(popLbl).
-				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
-			popBtn.Children(func() {
-				ui.Text(c, popLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
-			})
-			if popBtn.Clicked() {
-				a.OpenConsoleWindow()
-			}
-
-			refLbl := pickLang(zh, "刷新状态", "Refresh")
-			refBtn := ui.ButtonBase(c).Key("manage-refresh-all").Label(refLbl).
-				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
-			refBtn.Children(func() {
-				renderSemanticIcon(c, "arrow.clockwise", typeMicro, secondaryInk(theme))
-			})
-			if refBtn.Clicked() {
-				a.refreshActiveHubSources()
-			}
-
-			cfgBtnLbl := pickLang(zh, "完整设置", "Settings")
-			cfgBtn := ui.ButtonBase(c).Key("manage-open-settings").Label(cfgBtnLbl).
-				Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
-			cfgBtn.Children(func() {
-				ui.Text(c, cfgBtnLbl).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
-			})
-			if cfgBtn.Clicked() {
-				a.OpenSettings(SettingsTabGeneral)
-			}
-		})
+		a.renderManageHeader(c, theme, zh)
+		// The result and the armed confirmation of a maintenance action sit
+		// between the header and the scrolling body, so they are always on screen.
+		a.renderConsoleFeedback(c, theme, consoleSnap)
 
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
 			if activeTab == ConsoleTabOverview {
 				ui.Column(c).FillWidth().Gap(space8).Children(func() {
 					// 2x3 operational cards first so all Management cards remain visible in default Capsule height.
-					ui.Grid(c).Columns(2).Gap(space10).FillWidth().Children(func() {
+					ui.Grid(c).Columns(consoleColumns(c)).Gap(space10).FillWidth().Children(func() {
 						a.renderManageSyncCard(c, theme, syncState)
 						a.renderManageMediaCard(c, theme, cfg, clipStats)
 						a.renderManageTerminalCard(c, theme, cfg, sessions, diagnostics)
@@ -176,6 +132,64 @@ func (a *AppController) renderManagementHubView(c *ui.Context, theme *ui.Theme, 
 			}
 			a.renderConsoleBody(c, theme, cfg, activeTab, true)
 		})
+	})
+}
+
+// renderManageHeader is the ⌘8 header: Back, the Console tab chips, and Pop
+// Out / Refresh / Settings. At the default Capsule width everything shares one
+// row. When the row would not fit (a Capsule narrowed toward its 420dp minimum)
+// the tab chips move to a row of their own instead of squeezing the controls
+// at the trailing edge out of the window.
+func (a *AppController) renderManageHeader(c *ui.Context, theme *ui.Theme, zh bool) {
+	backLbl := pickLang(zh, "返回", "Back")
+	popLbl := i18n.T("console.pop_out")
+	refLbl := pickLang(zh, "刷新状态", "Refresh")
+	cfgLbl := pickLang(zh, "完整设置", "Settings")
+
+	chip := func(key, label, icon string, showLabel bool, onClick func()) {
+		btn := ui.ButtonBase(c).Key(key).Label(label).
+			Padding(space2, space6).Radius(radiusChip).Background(tileFill(theme)).Border(space1, hairline(theme)).FocusRing(false).Shrink(0)
+		btn.Children(func() {
+			ui.Row(c).Gap(space4).AlignItems(ui.Center).Children(func() {
+				if icon != "" {
+					renderSemanticIcon(c, icon, typeMicro, secondaryInk(theme))
+				}
+				if showLabel {
+					ui.Text(c, label).FontSize(typeMicro).FontWeight(600).TextColor(secondaryInk(theme)).SingleLine()
+				}
+			})
+		})
+		if btn.Clicked() {
+			onClick()
+		}
+	}
+	back := func() { chip("manage-back", backLbl, "chevron.left", true, a.CloseHubSurface) }
+	tools := func() {
+		chip("manage-console-popout", popLbl, "", true, a.OpenConsoleWindow)
+		chip("manage-refresh-all", refLbl, "arrow.clockwise", false, a.refreshActiveHubSources)
+		chip("manage-open-settings", cfgLbl, "", true, func() { a.OpenSettings(SettingsTabGeneral) })
+	}
+
+	availW, _ := c.Size()
+	iconChip := typeMicro + 2*space6 + 2*space1
+	need := consoleChipWidth(c, backLbl, true) + consoleTabsWidth(c) + consoleChipWidth(c, popLbl, false) +
+		iconChip + consoleChipWidth(c, cfgLbl, false) + 5*space4
+	if pickConsoleHeaderMode(availW-2*space14, need) == consoleHeaderOneRow {
+		ui.Row(c).Key("manage-header").FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
+			back()
+			a.renderConsoleTabStrip(c, theme, false)
+			ui.Spacer(c)
+			tools()
+		})
+		return
+	}
+	ui.Column(c).Key("manage-header").FillWidth().Gap(space4).Children(func() {
+		ui.Row(c).FillWidth().Gap(space4).AlignItems(ui.Center).Children(func() {
+			back()
+			ui.Spacer(c)
+			tools()
+		})
+		a.renderConsoleTabStrip(c, theme, true)
 	})
 }
 

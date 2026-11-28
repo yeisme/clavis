@@ -99,6 +99,7 @@ func (a *AppController) ActiveHubSurface() CapsuleHubSurface {
 // resetHubSurfaceSilent clears the active hub surface without invoking OnRepaint.
 func (a *AppController) resetHubSurfaceSilent() {
 	a.setHubSurfaceState(HubSurfaceNone)
+	a.ClearConsoleTransient()
 }
 
 // SetHubSurface activates or clears an operational hub inside the Capsule.
@@ -106,6 +107,14 @@ func (a *AppController) SetHubSurface(surface CapsuleHubSurface) {
 	a.setHubSurfaceState(surface)
 	if a == nil {
 		return
+	}
+	if surface != HubSurfaceManage {
+		// Leaving the Console must not leave an armed confirmation behind.
+		a.ClearConsoleTransient()
+	}
+	if surface != HubSurfaceNone {
+		// A hub covers the Agent controls: their confirmations are not in view.
+		a.disarmAgentConfirms()
 	}
 	a.mu.Lock()
 	repaint := a.OnRepaint
@@ -120,6 +129,12 @@ func (a *AppController) ToggleHubSurface(surface CapsuleHubSurface) CapsuleHubSu
 	next := a.toggleHubSurfaceState(surface)
 	if a == nil {
 		return next
+	}
+	if next != HubSurfaceManage {
+		a.ClearConsoleTransient()
+	}
+	if next != HubSurfaceNone {
+		a.disarmAgentConfirms()
 	}
 	a.mu.Lock()
 	repaint := a.OnRepaint

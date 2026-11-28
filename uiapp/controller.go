@@ -674,6 +674,7 @@ func (c *AppController) Close() {
 	}
 	c.flushUIState()
 	c.cancelLifeCtx()
+	c.stopConsoleTimers()
 	c.StopAll("close")
 	c.mu.Lock()
 	mcpManager := c.MCPManager
@@ -1268,8 +1269,15 @@ func (c *AppController) Dispatch(ev engine.Event) []engine.Effect {
 	}
 	enteredAgent := next.Phase == engine.PhaseOmnibox && next.OmniboxTab == config.TabAgent &&
 		(ev.Type == engine.EventOpenOmnibox || prev.Phase != engine.PhaseOmnibox || prev.OmniboxTab != config.TabAgent)
+	leftAgent := prev.Phase == engine.PhaseOmnibox && prev.OmniboxTab == config.TabAgent &&
+		(next.Phase != engine.PhaseOmnibox || next.OmniboxTab != config.TabAgent)
 	c.mu.Unlock()
 
+	if leftAgent {
+		// A confirmation lives only while the Agent tab shows it: leaving the tab
+		// (or closing the Capsule) must not leave a live "Confirm Send" behind.
+		c.disarmAgentConfirms()
+	}
 	if enteredAgent {
 		c.AgentRefresh()
 	}
@@ -1744,7 +1752,7 @@ func (c *AppController) executeEffect(eff engine.Effect, state engine.State) {
 			ctx, cancel := context.WithTimeout(lifeCtx, 2*time.Second)
 			defer cancel()
 			if res, err := hc.FocusPane(ctx, target); err != nil && lifeCtx.Err() == nil {
-				c.ShowToastOrHUD(nonEmptyOr(res.Message, err.Error()))
+				c.ShowToastOrHUD(agentControlMessage(res, err))
 			}
 		}()
 

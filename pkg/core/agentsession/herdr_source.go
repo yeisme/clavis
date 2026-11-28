@@ -3,8 +3,10 @@ package agentsession
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,7 +56,7 @@ func (c *HerdrClient) ListWorkspaces(ctx context.Context) ([]HerdrWorkspace, err
 	defer cancel()
 	out, err := c.executor.Output(callCtx, path, "workspace", "list")
 	if err != nil {
-		return nil, err
+		return nil, sanitizeHerdrError(err)
 	}
 	return parseHerdrWorkspaces(out)
 }
@@ -72,7 +74,7 @@ func (c *HerdrClient) ListAgents(ctx context.Context) ([]HerdrAgent, error) {
 	defer cancel()
 	out, err := c.executor.Output(callCtx, path, "agent", "list")
 	if err != nil {
-		return nil, err
+		return nil, sanitizeHerdrError(err)
 	}
 	return parseHerdrAgents(out)
 }
@@ -84,10 +86,18 @@ func (c *HerdrClient) ReadOutput(ctx context.Context, target string, lines int) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if containsCLIControl(target) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标 Agent 面板标识含有控制字符", false
+		return "", res, fmt.Errorf("agentsession: control character in read target")
+	}
 	target = strings.TrimSpace(target)
 	if target == "" {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "缺少目标 Agent 面板"
 		return "", res, fmt.Errorf("agentsession: empty read target")
+	}
+	if isUnsafeCLIIdentifier(target) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标 Agent 面板标识无效", false
+		return "", res, fmt.Errorf("agentsession: unsafe read target")
 	}
 	if lines <= 0 || lines > 200 {
 		lines = 60
@@ -106,13 +116,35 @@ func (c *HerdrClient) ReadOutput(ctx context.Context, target string, lines int) 
 		"--format", "text",
 	)
 	if err != nil {
+		if callCtx.Err() == context.DeadlineExceeded {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "agent_read_timeout", "读取终端输出超时，状态未知", false
+			return "", res, sanitizeHerdrError(err)
+		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "agent_read_failed", "无法读取终端输出", true
-		return "", res, err
+		return "", res, sanitizeHerdrError(err)
 	}
 	rawText := extractHerdrReadText(out)
-	sanitized, _ := SanitizeMultilineOutput(rawText, lines, 20<<10)
+	// The CLI line count is intentionally separate from the UI display budget.
+	// A caller may request 200 lines, while the rendered payload remains bounded
+	// to the same 180-line/20 KiB contract used by every provider.
+	sanitized, _ := SanitizeMultilineOutput(rawText, 180, 20<<10)
 	res.State, res.Code = host.StateReady, "ok"
 	return sanitized, res, nil
+}
+
+type sanitizedHerdrError struct {
+	cause   error
+	message string
+}
+
+func (e sanitizedHerdrError) Error() string { return e.message }
+func (e sanitizedHerdrError) Unwrap() error { return e.cause }
+
+func sanitizeHerdrError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sanitizedHerdrError{cause: err, message: SanitizeDiagnosticText(err.Error())}
 }
 
 func extractHerdrReadText(data []byte) string {
@@ -144,33 +176,123 @@ func shouldDiscoverHerdr(opts Options) bool {
 }
 
 func discoverHerdr(ctx context.Context, opts Options) ([]Session, []Diagnostic) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	budget := opts.ProviderTimeout
+	if budget <= 0 || budget > 500*time.Millisecond {
+		budget = 500 * time.Millisecond
+	}
+	discoverCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	ctx = discoverCtx
 	client := NewHerdrClientWithExecutor(opts.HerdrExecutor)
 	if _, ok := client.resolveBinary(); !ok {
 		return nil, nil
 	}
-	agents, err := client.ListAgents(ctx)
-	if err != nil {
+	// Workspace and pane discovery are independent daemon reads. Run them in
+	// parallel so the aggregate stays within the caller's 500 ms provider
+	// budget instead of spending that budget serially on two CLI calls.
+	type workspaceResult struct {
+		items []HerdrWorkspace
+		err   error
+	}
+	agentCh := make(chan struct {
+		items []HerdrAgent
+		err   error
+	}, 1)
+	workspaceCh := make(chan workspaceResult, 1)
+	go func() {
+		items, err := client.ListAgents(ctx)
+		agentCh <- struct {
+			items []HerdrAgent
+			err   error
+		}{items, err}
+	}()
+	go func() {
+		items, err := client.ListWorkspaces(ctx)
+		workspaceCh <- workspaceResult{items: items, err: err}
+	}()
+
+	var agents []HerdrAgent
+	var agentErr error
+	var workspaces []HerdrWorkspace
+	var workspaceErr error
+	for received := 0; received < 2; received++ {
+		select {
+		case result := <-agentCh:
+			agents, agentErr = result.items, result.err
+		case result := <-workspaceCh:
+			workspaces, workspaceErr = result.items, result.err
+		case <-ctx.Done():
+			return nil, []Diagnostic{{Provider: "herdr", Code: "timeout", Message: "herdr daemon discovery timed out"}}
+		}
+	}
+	if agentErr != nil {
 		code := "unavailable"
-		if ctx.Err() == context.DeadlineExceeded {
+		if ctx.Err() == context.DeadlineExceeded || errors.Is(agentErr, context.DeadlineExceeded) {
 			code = "timeout"
 		}
 		return nil, []Diagnostic{{Provider: "herdr", Code: code, Message: "herdr daemon unreachable or list failed"}}
 	}
-	wsLabels := make(map[string]string)
-	if workspaces, wsErr := client.ListWorkspaces(ctx); wsErr == nil {
-		for _, ws := range workspaces {
-			if strings.TrimSpace(ws.WorkspaceID) != "" && strings.TrimSpace(ws.Label) != "" {
-				wsLabels[ws.WorkspaceID] = strings.TrimSpace(ws.Label)
-			}
+	wsLabels := make(map[string]string, len(workspaces))
+	workspaceByID := make(map[string]HerdrWorkspace, len(workspaces))
+	for _, ws := range workspaces {
+		id := strings.TrimSpace(ws.WorkspaceID)
+		if id == "" {
+			continue
+		}
+		workspaceByID[id] = ws
+		if label := herdrWorkspaceLabel(ws); label != "" {
+			wsLabels[id] = label
 		}
 	}
+	var diagnostics []Diagnostic
+	// Workspace metadata is best-effort. Agent panes remain useful when a
+	// daemon revision does not expose workspace listing or it is shutting down,
+	// while the partial failure remains visible to the aggregate caller.
+	if workspaceErr != nil {
+		code := "unavailable"
+		if ctx.Err() == context.DeadlineExceeded || errors.Is(workspaceErr, context.DeadlineExceeded) {
+			code = "timeout"
+		}
+		diagnostics = append(diagnostics, Diagnostic{Provider: "herdr.workspace", Code: code, Message: "herdr workspace metadata unavailable"})
+	}
 
-	now := opts.Now()
+	now := time.Now()
+	if opts.Now != nil {
+		now = opts.Now()
+	}
 	out := make([]Session, 0, len(agents))
 	for _, a := range agents {
+		if ws, ok := workspaceByID[strings.TrimSpace(a.WorkspaceID)]; ok {
+			if a.AgentStatus == "" {
+				a.AgentStatus = ws.AgentStatus
+			}
+			a.PendingReview = a.PendingReview || ws.PendingReview
+			a.AwaitingHuman = a.AwaitingHuman || ws.AwaitingHuman
+			if a.WorkspaceLabel == "" {
+				a.WorkspaceLabel = herdrWorkspaceLabel(ws)
+			}
+			if a.WorkspacePath == "" {
+				a.WorkspacePath = firstNonEmpty(ws.Path, ws.CWD)
+			}
+			if a.WorkspaceNumber == 0 {
+				a.WorkspaceNumber = ws.Number
+			}
+			if a.PaneCount == 0 {
+				a.PaneCount = ws.PaneCount
+			}
+			if a.TabCount == 0 {
+				a.TabCount = ws.TabCount
+			}
+			if a.ActiveTabID == "" {
+				a.ActiveTabID = ws.ActiveTabID
+			}
+		}
 		out = append(out, sessionFromHerdrAgent(a, wsLabels, now))
 	}
-	return out, nil
+	return out, diagnostics
 }
 
 func sessionFromHerdrAgent(a HerdrAgent, wsLabels map[string]string, now time.Time) Session {
@@ -187,44 +309,108 @@ func sessionFromHerdrAgent(a HerdrAgent, wsLabels map[string]string, now time.Ti
 	if cwd == "" {
 		cwd = strings.TrimSpace(a.CWD)
 	}
+	workspaceID := strings.TrimSpace(a.WorkspaceID)
 	wsBase := basename(cwd)
-	wsLabel := wsLabels[a.WorkspaceID]
+	wsLabel := strings.TrimSpace(a.WorkspaceLabel)
+	if wsLabel == "" {
+		wsLabel = wsLabels[workspaceID]
+	}
 	if wsLabel == "" {
 		wsLabel = wsBase
 	}
 
 	title := herdrAgentTitle(a, wsLabel, provider)
-	status, pending := mapHerdrAgentStatus(a.AgentStatus)
-	var currentAction string
+	status, pendingByStatus := mapHerdrAgentStatus(a.AgentStatus)
+	pendingReview := a.PendingReview || pendingByStatus
+	awaitingHuman := a.AwaitingHuman || pendingByStatus
+	if pendingReview || awaitingHuman {
+		status = StatusWaiting
+	}
+	currentAction := sanitizeMessage(firstNonEmpty(a.CurrentAction, a.StatusReason))
+	resultLine := sanitizeMessage(a.ResultLine)
+	lastMessage := sanitizeMessage(a.LastMessage)
+	if resultLine == "" {
+		resultLine = lastMessage
+	}
 	if status == StatusRunning {
 		currentAction = "Active in " + firstNonEmpty(wsLabel, a.PaneID, "workspace")
-	} else if pending {
+	} else if pendingReview || awaitingHuman {
 		currentAction = "Waiting for confirmation in " + firstNonEmpty(a.PaneID, wsLabel)
+	}
+	lastActivity := parseHerdrTime(firstNonEmpty(a.LastActivity, a.UpdatedAt))
+	if lastActivity.IsZero() {
+		lastActivity = now
+	}
+	workspacePath := strings.TrimSpace(a.WorkspacePath)
+	if workspacePath == "" {
+		workspacePath = cwd
+	}
+	agentSessionSource := strings.TrimSpace(a.AgentSession.Source)
+	if agentSessionSource == "" {
+		agentSessionSource = "herdr"
 	}
 
 	return Session{
 		ID:               id,
 		Provider:         provider,
-		Title:            title,
+		Title:            sanitizeMessage(title),
 		Status:           status,
-		LastActivityAt:   now,
-		PendingReview:    pending,
-		AwaitingHuman:    pending,
-		CurrentAction:    currentAction,
+		LastActivityAt:   lastActivity,
+		LastMessage:      lastMessage,
+		PendingReview:    pendingReview,
+		AwaitingHuman:    awaitingHuman,
+		CurrentAction:    sanitizeMessage(currentAction),
+		ResultLine:       resultLine,
 		Workspace:        wsBase,
-		WorkspaceID:      strings.TrimSpace(a.WorkspaceID),
-		WorkspaceLabel:   wsLabel,
+		WorkspaceID:      workspaceID,
+		WorkspaceLabel:   sanitizeMessage(wsLabel),
+		WorkspacePath:    SanitizeDiagnosticText(workspacePath),
+		WorkspaceNumber:  a.WorkspaceNumber,
+		PaneCount:        a.PaneCount,
+		TabCount:         a.TabCount,
+		ActiveTabID:      strings.TrimSpace(a.ActiveTabID),
 		PaneID:           strings.TrimSpace(a.PaneID),
 		TabID:            strings.TrimSpace(a.TabID),
-		AgentName:        strings.TrimSpace(a.Name),
-		DisplayAgent:     strings.TrimSpace(a.DisplayAgent),
+		AgentName:        sanitizeMessage(a.Name),
+		DisplayAgent:     sanitizeMessage(a.DisplayAgent),
+		PaneTitle:        sanitizeMessage(firstNonEmpty(a.PaneTitle, a.TerminalTitle)),
+		AgentStatus:      strings.ToLower(strings.TrimSpace(a.AgentStatus)),
+		StateChangeSeq:   a.StateChangeSeq,
+		AgentSessionKind: strings.TrimSpace(a.AgentSession.Kind),
+		AgentSessionSrc:  agentSessionSource,
 		InteractiveReady: a.InteractiveReady,
 		Focused:          a.Focused,
 		HerdrManaged:     true,
 		TargetRef:        strings.TrimSpace(a.PaneID),
-		Source:           firstNonEmpty(a.AgentSession.Value, "herdr:"+a.PaneID),
+		Source:           "herdr:" + firstNonEmpty(a.PaneID, id),
 		ObservedAt:       now,
 	}
+}
+
+func herdrWorkspaceLabel(ws HerdrWorkspace) string {
+	return strings.TrimSpace(firstNonEmpty(ws.Label, ws.Name, basename(firstNonEmpty(ws.Path, ws.CWD)), ws.WorkspaceID))
+}
+
+func parseHerdrTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return parsed
+	}
+	if unix, err := time.Parse("2006-01-02 15:04:05Z07:00", raw); err == nil {
+		return unix
+	}
+	if number, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if number > 1_000_000_000_000 {
+			return time.UnixMilli(number)
+		}
+		if number > 0 {
+			return time.Unix(number, 0)
+		}
+	}
+	return time.Time{}
 }
 
 func extractHerdrSessionID(rawVal, paneID string) string {
@@ -273,10 +459,13 @@ func herdrAgentTitle(a HerdrAgent, wsLabel, provider string) string {
 }
 
 func mapHerdrAgentStatus(raw string) (Status, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	raw = strings.ReplaceAll(raw, "-", "_")
+	raw = strings.ReplaceAll(raw, " ", "_")
+	switch raw {
 	case "working", "running", "active", "in_progress", "busy":
 		return StatusRunning, false
-	case "blocked", "awaiting_human", "needs_confirmation", "approval":
+	case "blocked", "awaiting_human", "needs_confirmation", "needs_human", "approval", "pending_review", "review":
 		return StatusWaiting, true
 	case "done", "stopped", "completed", "closed", "exited":
 		return StatusStopped, false

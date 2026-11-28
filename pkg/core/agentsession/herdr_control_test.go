@@ -379,3 +379,31 @@ func TestHerdrControlRejectsLeadingDashOptionInjection(t *testing.T) {
 		t.Fatalf("option injection attempts must never invoke herdr CLI, got calls=%v", exec.calls)
 	}
 }
+
+func TestHerdrControlRejectsTrailingControlCharacters(t *testing.T) {
+	ctrl := NewHerdrController(&mockHerdrMatrixExec{listOut: `[{"pane_id":"w4:p1","agent":"codex"}]`})
+	for _, tc := range []struct {
+		name string
+		call func() (host.OperationResult, error)
+	}{
+		{"focus", func() (host.OperationResult, error) {
+			return ctrl.FocusPane(context.Background(), "w4:p1\n")
+		}},
+		{"workspace", func() (host.OperationResult, error) {
+			return ctrl.FocusWorkspace(context.Background(), "w4\r")
+		}},
+		{"start-cli", func() (host.OperationResult, error) {
+			return ctrl.StartAgent(context.Background(), "w4", "codex\n", "")
+		}},
+		{"wait", func() (host.OperationResult, error) {
+			return ctrl.WaitState(context.Background(), "w4:p1", "idle\n", time.Second)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.call()
+			if err == nil || res.State != host.StateFailed {
+				t.Fatalf("expected control-character rejection, got res=%+v err=%v", res, err)
+			}
+		})
+	}
+}

@@ -43,11 +43,7 @@ func SanitizeMultilineOutput(s string, maxLines, maxBytes int) (string, bool) {
 
 	truncated := false
 	if len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut]
+		s = truncateUTF8(s, maxBytes)
 		truncated = true
 	}
 
@@ -66,9 +62,41 @@ func SanitizeMultilineOutput(s string, maxLines, maxBytes int) (string, bool) {
 
 	out := strings.Join(rawLines, "\n")
 	if strings.Count(out, "```")%2 != 0 {
-		out += "\n```"
+		closing := "\n```"
+		// Reserve one line and the closing fence inside the same byte budget.
+		if maxLines > 0 && strings.Count(out, "\n")+1 >= maxLines {
+			lines := strings.Split(out, "\n")
+			if len(lines) > 1 {
+				out = strings.Join(lines[1:], "\n")
+			}
+		}
+		if len(out)+len(closing) > maxBytes {
+			out = truncateUTF8(out, maxBytes-len(closing))
+			truncated = true
+		}
+		if maxBytes >= len(closing) {
+			out += closing
+		}
+	}
+	if len(out) > maxBytes {
+		out = truncateUTF8(out, maxBytes)
+		truncated = true
 	}
 	return out, truncated
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func sanitizeMessage(s string) string {

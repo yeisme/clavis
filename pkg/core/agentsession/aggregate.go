@@ -9,18 +9,26 @@ func mergeSessions(items []Session) []Session {
 	if len(items) <= 1 {
 		return items
 	}
-	// First pass: index non-herdr sessions by normalized ID so live Herdr
-	// panes can enrich and supersede stale file snapshots without losing rich
-	// local titles or last messages.
-	herdrIdx := make(map[string]int)
+	// Keep live Herdr rows first so a pane wins over a stale file snapshot.
+	// Index every stable identity we have. Some providers use a session ID,
+	// while Herdr's pane identity is the only durable key during startup.
+	identityIdx := make(map[string]int, len(items)*2)
 	out := make([]Session, 0, len(items))
 	for _, s := range items {
 		if !s.HerdrManaged {
 			continue
 		}
-		key := strings.TrimSpace(s.ID)
-		if key != "" {
-			herdrIdx[key] = len(out)
+		if primary := sessionPrimaryKey(s); primary != "" {
+			if existing, ok := identityIdx[primary]; ok {
+				out[existing] = mergeSessionRows(out[existing], s)
+				continue
+			}
+		}
+		idx := len(out)
+		for _, key := range sessionIdentityKeys(s) {
+			if key != "" {
+				identityIdx[key] = idx
+			}
 		}
 		out = append(out, s)
 	}
@@ -28,32 +36,119 @@ func mergeSessions(items []Session) []Session {
 		if s.HerdrManaged {
 			continue
 		}
-		id := strings.TrimSpace(s.ID)
-		if idx, ok := herdrIdx[id]; ok {
-			merged := out[idx]
-			if merged.LastMessage == "" && s.LastMessage != "" {
-				merged.LastMessage = s.LastMessage
-			}
-			if merged.ResultLine == "" && s.ResultLine != "" {
-				merged.ResultLine = s.ResultLine
-			}
-			if merged.CurrentAction == "" && s.CurrentAction != "" {
-				merged.CurrentAction = s.CurrentAction
-			}
-			if s.Title != "" && (merged.Title == "" || merged.Title == merged.AgentName || merged.Title == merged.Provider) {
-				merged.Title = s.Title
-			}
-			if !s.LastActivityAt.IsZero() && s.LastActivityAt.After(merged.LastActivityAt) {
-				merged.LastActivityAt = s.LastActivityAt
-			}
-			merged.PendingReview = merged.PendingReview || s.PendingReview
-			merged.AwaitingHuman = merged.AwaitingHuman || s.AwaitingHuman
-			out[idx] = merged
+		idx, ok := firstSessionIdentityIndex(identityIdx, s)
+		if ok {
+			out[idx] = mergeSessionRows(out[idx], s)
 			continue
 		}
 		out = append(out, s)
 	}
 	return out
+}
+
+func sessionPrimaryKey(s Session) string {
+	if key := strings.TrimSpace(s.PaneID); key != "" {
+		return "pane:" + strings.ToLower(key)
+	}
+	if key := strings.TrimSpace(s.ID); key != "" {
+		return "id:" + key
+	}
+	return ""
+}
+
+func sessionIdentityKeys(s Session) []string {
+	keys := make([]string, 0, 4)
+	if id := strings.TrimSpace(s.ID); id != "" {
+		keys = append(keys, "id:"+id)
+	}
+	if pane := strings.TrimSpace(s.PaneID); pane != "" {
+		keys = append(keys, "pane:"+strings.ToLower(pane))
+	}
+	if target := strings.TrimSpace(s.TargetRef); target != "" {
+		keys = append(keys, "target:"+strings.ToLower(target))
+	}
+	if source := strings.TrimSpace(s.Source); source != "" && strings.HasPrefix(strings.ToLower(source), "herdr:") {
+		keys = append(keys, "source:"+strings.ToLower(source))
+	}
+	return keys
+}
+
+func firstSessionIdentityIndex(index map[string]int, s Session) (int, bool) {
+	for _, key := range sessionIdentityKeys(s) {
+		if idx, ok := index[key]; ok {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
+func mergeSessionRows(live, local Session) Session {
+	merged := live
+	if merged.LastMessage == "" {
+		merged.LastMessage = local.LastMessage
+	}
+	if merged.ResultLine == "" {
+		merged.ResultLine = local.ResultLine
+	}
+	if merged.CurrentAction == "" {
+		merged.CurrentAction = local.CurrentAction
+	}
+	if merged.Title == "" || merged.Title == merged.AgentName || merged.Title == merged.Provider {
+		if local.Title != "" {
+			merged.Title = local.Title
+		}
+	}
+	if merged.Workspace == "" {
+		merged.Workspace = local.Workspace
+	}
+	if merged.WorkspaceLabel == "" {
+		merged.WorkspaceLabel = local.WorkspaceLabel
+	}
+	if merged.WorkspacePath == "" {
+		merged.WorkspacePath = local.WorkspacePath
+	}
+	if merged.PaneTitle == "" {
+		merged.PaneTitle = local.PaneTitle
+	}
+	if merged.AgentName == "" {
+		merged.AgentName = local.AgentName
+	}
+	if merged.DisplayAgent == "" {
+		merged.DisplayAgent = local.DisplayAgent
+	}
+	if merged.AgentStatus == "" {
+		merged.AgentStatus = local.AgentStatus
+	}
+	if merged.WorkspaceNumber == 0 {
+		merged.WorkspaceNumber = local.WorkspaceNumber
+	}
+	if merged.PaneCount == 0 {
+		merged.PaneCount = local.PaneCount
+	}
+	if merged.TabCount == 0 {
+		merged.TabCount = local.TabCount
+	}
+	if merged.ActiveTabID == "" {
+		merged.ActiveTabID = local.ActiveTabID
+	}
+	if merged.StateChangeSeq == 0 {
+		merged.StateChangeSeq = local.StateChangeSeq
+	}
+	if merged.AgentSessionKind == "" {
+		merged.AgentSessionKind = local.AgentSessionKind
+	}
+	if merged.AgentSessionSrc == "" {
+		merged.AgentSessionSrc = local.AgentSessionSrc
+	}
+	if merged.LastActivityAt.IsZero() || local.LastActivityAt.After(merged.LastActivityAt) {
+		merged.LastActivityAt = local.LastActivityAt
+	}
+	merged.PendingReview = merged.PendingReview || local.PendingReview
+	merged.AwaitingHuman = merged.AwaitingHuman || local.AwaitingHuman
+	if merged.Status == StatusUnknown && local.Status != StatusUnknown {
+		merged.Status = local.Status
+	}
+	return merged
 }
 
 func sessionSortRank(s Session) int {

@@ -36,6 +36,10 @@ func isUnsafeCLIIdentifier(v string) bool {
 	return isUnsafeCLIValue(v) || strings.ContainsAny(v, "\r\n")
 }
 
+func containsCLIControl(v string) bool {
+	return strings.ContainsAny(v, "\x00\r\n")
+}
+
 // SendPromptRequest carries gated parameters for `herdr agent send`.
 type SendPromptRequest struct {
 	Target    string
@@ -70,12 +74,20 @@ func (c *HerdrController) resolveBinary() (string, bool) {
 
 // FocusPane switches focus directly to paneID via `herdr agent focus <paneID>`.
 func (c *HerdrController) FocusPane(ctx context.Context, paneID string) (host.OperationResult, error) {
+	if c == nil {
+		res := host.OperationResult{ObservedAt: time.Now(), State: host.StateFailed, Code: "herdr_unavailable", Message: "未检测到 herdr"}
+		return res, fmt.Errorf("agentsession: nil herdr controller")
+	}
 	return NewHerdrClientWithExecutor(c.executor).FocusPane(ctx, paneID)
 }
 
 // FocusPane focuses a pane via HerdrClient cleanly.
 func (c *HerdrClient) FocusPane(ctx context.Context, paneID string) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
+	if containsCLIControl(paneID) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标面板 ID 含有控制字符", false
+		return res, fmt.Errorf("agentsession: control character in pane id")
+	}
 	paneID = strings.TrimSpace(paneID)
 	if paneID == "" {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "缺少目标面板 ID"
@@ -83,7 +95,7 @@ func (c *HerdrClient) FocusPane(ctx context.Context, paneID string) (host.Operat
 	}
 	if isUnsafeCLIIdentifier(paneID) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "目标面板 ID 不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe pane id %q", paneID)
+		return res, fmt.Errorf("agentsession: unsafe pane id")
 	}
 	path, ok := c.resolveBinary()
 	if !ok {
@@ -98,10 +110,10 @@ func (c *HerdrClient) FocusPane(ctx context.Context, paneID string) (host.Operat
 	if _, err := c.executor.Output(callCtx, path, "agent", "focus", paneID); err != nil {
 		if callCtx.Err() == context.DeadlineExceeded {
 			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "focus_timeout", "切换焦点超时，状态未知", false
-			return res, err
+			return res, sanitizeHerdrError(err)
 		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "focus_failed", SanitizeDiagnosticText(err.Error()), true
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "ok"
 	return res, nil
@@ -110,6 +122,10 @@ func (c *HerdrClient) FocusPane(ctx context.Context, paneID string) (host.Operat
 // FocusWorkspace switches Herdr workspace via `herdr workspace focus <workspaceID>`.
 func (c *HerdrController) FocusWorkspace(ctx context.Context, workspaceID string) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
+	if containsCLIControl(workspaceID) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_workspace", "工作区 ID 含有控制字符", false
+		return res, fmt.Errorf("agentsession: control character in workspace id")
+	}
 	workspaceID = strings.TrimSpace(workspaceID)
 	if workspaceID == "" {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "缺少目标工作区 ID"
@@ -117,7 +133,7 @@ func (c *HerdrController) FocusWorkspace(ctx context.Context, workspaceID string
 	}
 	if isUnsafeCLIIdentifier(workspaceID) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "工作区 ID 不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe workspace id %q", workspaceID)
+		return res, fmt.Errorf("agentsession: unsafe workspace id")
 	}
 	path, ok := c.resolveBinary()
 	if !ok {
@@ -132,10 +148,10 @@ func (c *HerdrController) FocusWorkspace(ctx context.Context, workspaceID string
 	if _, err := c.executor.Output(callCtx, path, "workspace", "focus", workspaceID); err != nil {
 		if callCtx.Err() == context.DeadlineExceeded {
 			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "workspace_focus_timeout", "切换工作区超时", false
-			return res, err
+			return res, sanitizeHerdrError(err)
 		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "workspace_focus_failed", SanitizeDiagnosticText(err.Error()), true
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "ok"
 	return res, nil
@@ -144,6 +160,10 @@ func (c *HerdrController) FocusWorkspace(ctx context.Context, workspaceID string
 // RenameAgent sets the Herdr agent name (`herdr agent rename <target> <newName>`).
 func (c *HerdrController) RenameAgent(ctx context.Context, target, newName string) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
+	if containsCLIControl(target) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标面板 ID 含有控制字符", false
+		return res, fmt.Errorf("agentsession: control character in rename target")
+	}
 	target = strings.TrimSpace(target)
 	cleanName := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(newName, "\n", " "), "\r", " "))
 	if target == "" || cleanName == "" || len([]rune(cleanName)) > 40 {
@@ -152,11 +172,11 @@ func (c *HerdrController) RenameAgent(ctx context.Context, target, newName strin
 	}
 	if isUnsafeCLIIdentifier(target) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "目标面板 ID 不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe rename target %q", target)
+		return res, fmt.Errorf("agentsession: unsafe rename target")
 	}
 	if isUnsafeCLIValue(cleanName) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_name", "名称不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe agent name %q", cleanName)
+		return res, fmt.Errorf("agentsession: unsafe agent name")
 	}
 	path, ok := c.resolveBinary()
 	if !ok {
@@ -171,10 +191,10 @@ func (c *HerdrController) RenameAgent(ctx context.Context, target, newName strin
 	if _, err := c.executor.Output(callCtx, path, "agent", "rename", target, cleanName); err != nil {
 		if callCtx.Err() == context.DeadlineExceeded {
 			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "rename_timeout", "重命名超时，请刷新确认", false
-			return res, err
+			return res, sanitizeHerdrError(err)
 		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "rename_failed", SanitizeDiagnosticText(err.Error()), true
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "ok"
 	return res, nil
@@ -192,6 +212,10 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 		return res, fmt.Errorf("agentsession: send prompt requires explicit confirmation")
 	}
 	target := strings.TrimSpace(req.Target)
+	if containsCLIControl(req.Target) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标面板 ID 含有控制字符", false
+		return res, fmt.Errorf("agentsession: control character in send target")
+	}
 	msg := strings.TrimSpace(req.Message)
 	if target == "" || msg == "" || strings.ContainsRune(msg, '\x00') {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_send_request", "目标面板或指令内容为空"
@@ -199,7 +223,7 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 	}
 	if isUnsafeCLIIdentifier(target) {
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "invalid_target", "目标面板 ID 不能以 - 开头", false
-		return res, fmt.Errorf("agentsession: unsafe send target %q", target)
+		return res, fmt.Errorf("agentsession: unsafe send target")
 	}
 	if containsSendSecret(msg) {
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "secret_blocked", "检测到疑似密钥或令牌前缀，已阻止向终端明文发送", false
@@ -218,7 +242,7 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 	agents, err := NewHerdrClientWithExecutor(c.executor).ListAgents(ctx)
 	if err != nil {
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "target_verify_failed", "无法实时核对目标 Agent", true
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	found := false
 	for _, a := range agents {
@@ -229,14 +253,14 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 	}
 	if !found {
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "target_not_found", "目标 Agent 面板已不存在或已退出", false
-		return res, fmt.Errorf("agentsession: target %q not found in live herdr agents", target)
+		return res, fmt.Errorf("agentsession: target not found in live herdr agents")
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	if _, err := c.executor.Output(callCtx, path, "agent", "send", target, "--message", msg); err != nil {
 		res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "send_outcome_unknown", "指令已投递或超时（状态未知，禁止自动重试）", false
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "sent"
 	return res, nil
@@ -245,20 +269,32 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 // StartAgent spawns an allowlisted agent CLI inside a Herdr workspace.
 func (c *HerdrController) StartAgent(ctx context.Context, workspace, agentCLI, name string) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
+	if containsCLIControl(agentCLI) {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "disallowed_agent_cli", "Agent CLI 含有控制字符", false
+		return res, fmt.Errorf("agentsession: control character in agent CLI")
+	}
 	cli := strings.ToLower(strings.TrimSpace(agentCLI))
 	if !allowedHerdrAgentCLIs[cli] {
 		res.State, res.Code, res.Message = host.StateFailed, "disallowed_agent_cli", "仅允许启动受信任白名单 Agent (claude/codex/pi/agy/gemini/opencode)"
-		return res, fmt.Errorf("agentsession: disallowed agent CLI %q", agentCLI)
+		return res, fmt.Errorf("agentsession: disallowed agent CLI")
 	}
 	ws := strings.TrimSpace(workspace)
+	if containsCLIControl(workspace) {
+		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "工作区 ID 含有控制字符"
+		return res, fmt.Errorf("agentsession: control character in workspace")
+	}
 	if ws != "" && isUnsafeCLIIdentifier(ws) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "工作区 ID 不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe workspace %q", ws)
+		return res, fmt.Errorf("agentsession: unsafe workspace")
 	}
 	nm := strings.TrimSpace(name)
+	if containsCLIControl(name) {
+		res.State, res.Code, res.Message = host.StateFailed, "invalid_name", "名称含有控制字符"
+		return res, fmt.Errorf("agentsession: control character in agent name")
+	}
 	if nm != "" && isUnsafeCLIIdentifier(nm) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_name", "名称不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe agent name %q", nm)
+		return res, fmt.Errorf("agentsession: unsafe agent name")
 	}
 	path, ok := c.resolveBinary()
 	if !ok {
@@ -278,8 +314,12 @@ func (c *HerdrController) StartAgent(ctx context.Context, workspace, agentCLI, n
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if _, err := c.executor.Output(callCtx, path, args...); err != nil {
+		if callCtx.Err() == context.DeadlineExceeded {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "agent_start_timeout", "启动 Agent 超时，状态未知", false
+			return res, sanitizeHerdrError(err)
+		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "agent_start_failed", SanitizeDiagnosticText(err.Error()), true
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "started"
 	return res, nil
@@ -288,6 +328,10 @@ func (c *HerdrController) StartAgent(ctx context.Context, workspace, agentCLI, n
 // WaitState waits via `herdr agent wait <target> --state <state>` for completion/idle notifications.
 func (c *HerdrController) WaitState(ctx context.Context, target, state string, timeout time.Duration) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
+	if containsCLIControl(target) {
+		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "监听目标含有控制字符"
+		return res, fmt.Errorf("agentsession: control character in wait target")
+	}
 	target = strings.TrimSpace(target)
 	if target == "" {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "缺少监听目标"
@@ -295,7 +339,11 @@ func (c *HerdrController) WaitState(ctx context.Context, target, state string, t
 	}
 	if isUnsafeCLIIdentifier(target) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_target", "监听目标不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe wait target %q", target)
+		return res, fmt.Errorf("agentsession: unsafe wait target")
+	}
+	if containsCLIControl(state) {
+		res.State, res.Code, res.Message = host.StateFailed, "invalid_state", "等待状态含有控制字符"
+		return res, fmt.Errorf("agentsession: control character in wait state")
 	}
 	state = strings.TrimSpace(state)
 	if state == "" {
@@ -303,7 +351,7 @@ func (c *HerdrController) WaitState(ctx context.Context, target, state string, t
 	}
 	if isUnsafeCLIIdentifier(state) {
 		res.State, res.Code, res.Message = host.StateFailed, "invalid_state", "等待状态不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe wait state %q", state)
+		return res, fmt.Errorf("agentsession: unsafe wait state")
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -322,10 +370,10 @@ func (c *HerdrController) WaitState(ctx context.Context, target, state string, t
 	if _, err := c.executor.Output(callCtx, path, "agent", "wait", target, "--state", state, "--timeout", fmt.Sprintf("%d", secs)); err != nil {
 		if callCtx.Err() == context.DeadlineExceeded {
 			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "wait_timeout", "等待状态超时", false
-			return res, err
+			return res, sanitizeHerdrError(err)
 		}
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "wait_failed", SanitizeDiagnosticText(err.Error()), false
-		return res, err
+		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "matched"
 	return res, nil
