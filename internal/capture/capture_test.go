@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 )
 
 type mockRunner struct {
@@ -191,6 +192,28 @@ func TestLinuxCapturerRoutesSlurpThroughRunner(t *testing.T) {
 	}
 }
 
+func TestReadCapturedPNGMetadataAndEmptyOutput(t *testing.T) {
+	path := t.TempDir() + "/capture.png"
+	if err := os.WriteFile(path, samplePNG(7, 5), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := readCapturedPNG(path)
+	if err != nil {
+		t.Fatalf("readCapturedPNG: %v", err)
+	}
+	if res.Cancelled || res.Width != 7 || res.Height != 5 || len(res.PNG) == 0 || res.CapturedAt.IsZero() {
+		t.Fatalf("unexpected PNG result: %+v", res)
+	}
+	empty := t.TempDir() + "/empty.png"
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = readCapturedPNG(empty)
+	if err != nil || !res.Cancelled {
+		t.Fatalf("empty PNG result = (%+v, %v), want cancellation", res, err)
+	}
+}
+
 func TestWindowsCapturerInteractiveCancelAndFallback(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows mock capturer test runs on windows")
@@ -238,5 +261,49 @@ func TestWindowsCapturerInteractiveCancelAndFallback(t *testing.T) {
 	}
 	if !slices.Equal(calls, []string{"ms-screenclip:", "gdi-capture"}) {
 		t.Fatalf("fallback calls = %v, want [ms-screenclip: gdi-capture]", calls)
+	}
+}
+
+func TestWindowsCapturerRunnerCancellationAndPartialError(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows runner test runs on windows")
+	}
+	entered := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cap := NewCapturerWithRunner(&mockRunner{runFn: func(ctx context.Context, _ string, _ ...string) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}})
+	resultCh := make(chan error, 1)
+	go func() {
+		_, err := cap.CaptureInteractive(ctx)
+		resultCh <- err
+	}()
+	select {
+	case <-entered:
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("runner was not invoked")
+	}
+	select {
+	case err := <-resultCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled runner err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capture did not return after runner cancellation")
+	}
+
+	partial := samplePNG(2, 2)
+	capPartial := NewCapturerWithRunner(&mockRunner{runFn: func(_ context.Context, _ string, args ...string) error {
+		if err := os.WriteFile(args[len(args)-1], partial, 0o600); err != nil {
+			return err
+		}
+		return errors.New("runner failed after writing output")
+	}})
+	if _, err := capPartial.CaptureInteractive(context.Background()); err == nil || err.Error() != "runner failed after writing output" {
+		t.Fatalf("partial output error = %v, want runner failure", err)
 	}
 }

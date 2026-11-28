@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -204,6 +205,84 @@ func TestValidateWinOpenAppTarget(t *testing.T) {
 	}
 	if !isWinDirectExecutablePath(`C:\Windows\System32\notepad.exe`) || isWinDirectExecutablePath(`C:\temp\evil.cmd`) {
 		t.Fatal("direct executable filter mismatch")
+	}
+}
+
+func TestNormalizeWinProcessNameAndDefaultClipboardExclusions(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+		excl bool
+	}{
+		{`C:\\Program Files\\1Password\\1PASSWORD.EXE`, "1password", true},
+		{"KeePassXC.exe", "keepassxc", true},
+		{"keepass.exe", "keepass", false},
+		{"  notepad  ", "notepad", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeWinProcessName(tc.name); got != tc.want {
+				t.Fatalf("normalizeWinProcessName(%q) = %q, want %q", tc.name, got, tc.want)
+			}
+			if got := isWinDefaultExcludedProcess(tc.name); got != tc.excl {
+				t.Fatalf("isWinDefaultExcludedProcess(%q) = %v, want %v", tc.name, got, tc.excl)
+			}
+		})
+	}
+}
+
+func TestWinOpenAppTargetPresets(t *testing.T) {
+	for _, tc := range []struct {
+		bundle string
+		want   string
+	}{
+		{"com.apple.Terminal", "wt.exe"},
+		{"COM.MICROSOFT.VSCODE", "code.exe"},
+		{"com.apple.finder", "explorer.exe"},
+		{"notepad.exe", "notepad.exe"},
+	} {
+		if got := winOpenAppTargetPreset(tc.bundle); got != tc.want {
+			t.Fatalf("winOpenAppTargetPreset(%q) = %q, want %q", tc.bundle, got, tc.want)
+		}
+	}
+}
+
+func TestWinUIPIDiagnosticHint(t *testing.T) {
+	if got := winUIPIDiagnosticHint(winUIPIDiagnosticState{
+		ForegroundKnown:    true,
+		ForegroundElevated: true,
+		ClavisKnown:        true,
+		ClavisElevated:     false,
+	}); got == "" || !strings.Contains(got, "administrator") {
+		t.Fatalf("elevated foreground hint = %q, want actionable administrator guidance", got)
+	}
+	if got := winUIPIDiagnosticHint(winUIPIDiagnosticState{
+		ForegroundKnown: true,
+		ClavisKnown:     true,
+	}); got != "" {
+		t.Fatalf("non-elevated foreground hint = %q, want empty", got)
+	}
+	if got := winUIPIDiagnosticHint(winUIPIDiagnosticState{ClipboardOwner: 42}); got != "" {
+		t.Fatalf("owner without elevation evidence hint = %q, want empty", got)
+	}
+	if got := winUIPIDiagnosticHint(winUIPIDiagnosticState{
+		ClipboardOwner:         42,
+		ClipboardOwnerKnown:    true,
+		ClipboardOwnerElevated: true,
+		ClavisKnown:            true,
+		ClavisElevated:         false,
+	}); !strings.Contains(got, "clipboard owner") {
+		t.Fatalf("clipboard owner elevation hint = %q", got)
+	}
+}
+
+func TestFormatWinClipboardOwner(t *testing.T) {
+	if window, process := formatWinClipboardOwner(0, "ignored.exe"); window != "" || process != "" {
+		t.Fatalf("empty owner = (%q, %q)", window, process)
+	}
+	if window, process := formatWinClipboardOwner(0x2a, " Owner.EXE "); window != "0x2a" || process != "Owner.EXE" {
+		t.Fatalf("owner = (%q, %q)", window, process)
 	}
 }
 

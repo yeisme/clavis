@@ -237,4 +237,20 @@ func TestWindowsBridgeStopWaitsForBackgroundWorkers(t *testing.T) {
 	}
 }
 
+func TestWindowsBridgeDiagnosticsIncludeElevationState(t *testing.T) {
+	b := newPlatformBridge(Options{}).(*windowsBridge)
+	details := b.hookHealthDetails()
+	for _, key := range []string{"hookReinstalls", "mouseHook", "secureInput", "foregroundElevated", "clavisElevated"} {
+		if _, ok := details[key]; !ok {
+			t.Fatalf("hookHealthDetails missing %q: %v", key, details)
+		}
+	}
+	if details["clavisElevated"] == "unknown" {
+		t.Fatalf("current process elevation should be queryable: %v", details)
+	}
+	if ownerWindow, ownerProcess := winClipboardOwnerInfo(); ownerWindow != 0 && ownerProcess == "" {
+		t.Logf("clipboard owner window 0x%x has no readable process name", ownerWindow)
+	}
+}
+
 var _ host.CursorAnchor

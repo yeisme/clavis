@@ -303,8 +303,97 @@ func (b *windowsBridge) hookHealthDetails() map[string]string {
 		"mouseHook":      fmt.Sprintf("%v", b.health.mouseOK.Load()),
 		"secureInput":    fmt.Sprintf("%v", b.currentSecureInput(time.Now())),
 	}
+	ownerHwnd, ownerProcess := winClipboardOwnerInfo()
+	ownerElevated, ownerKnown := winWindowIsElevated(ownerHwnd)
+	if ownerWindow, ownerName := formatWinClipboardOwner(ownerHwnd, ownerProcess); ownerWindow != "" {
+		d["clipboardOwnerWindow"] = ownerWindow
+		if ownerName != "" {
+			d["clipboardOwnerProcess"] = ownerName
+		}
+		if ownerKnown {
+			d["clipboardOwnerElevated"] = fmt.Sprintf("%v", ownerElevated)
+		} else {
+			d["clipboardOwnerElevated"] = "unknown"
+		}
+	}
+	foregroundHwnd, _, _ := procGetForegroundWindow.Call()
+	foregroundElevated, foregroundKnown := winWindowIsElevated(foregroundHwnd)
+	clavisElevated, clavisErr := winCurrentProcessIsElevated()
+	if foregroundKnown {
+		d["foregroundElevated"] = fmt.Sprintf("%v", foregroundElevated)
+	} else {
+		d["foregroundElevated"] = "unknown"
+	}
+	if clavisErr == nil {
+		d["clavisElevated"] = fmt.Sprintf("%v", clavisElevated)
+	} else {
+		d["clavisElevated"] = "unknown"
+	}
+	if hint := winUIPIDiagnosticHint(winUIPIDiagnosticState{
+		ForegroundElevated:     foregroundElevated,
+		ForegroundKnown:        foregroundKnown,
+		ClavisElevated:         clavisElevated,
+		ClavisKnown:            clavisErr == nil,
+		ClipboardOwner:         ownerHwnd,
+		ClipboardOwnerElevated: ownerElevated,
+		ClipboardOwnerKnown:    ownerKnown,
+	}); hint != "" {
+		d["uipiHint"] = hint
+	}
 	if e := b.health.errString(); e != "" {
 		d["hookError"] = e
 	}
 	return d
+}
+
+type winTokenElevation struct {
+	TokenIsElevated uint32
+}
+
+func winTokenIsElevated(token windows.Token) (bool, error) {
+	var elevation winTokenElevation
+	var returned uint32
+	err := windows.GetTokenInformation(
+		token,
+		windows.TokenElevation,
+		(*byte)(unsafe.Pointer(&elevation)),
+		uint32(unsafe.Sizeof(elevation)),
+		&returned,
+	)
+	if err != nil {
+		return false, err
+	}
+	return elevation.TokenIsElevated != 0, nil
+}
+
+func winCurrentProcessIsElevated() (bool, error) {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return false, err
+	}
+	defer token.Close()
+	return winTokenIsElevated(token)
+}
+
+func winWindowIsElevated(hwnd uintptr) (bool, bool) {
+	if hwnd == 0 {
+		return false, false
+	}
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return false, false
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false, false
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return false, false
+	}
+	defer token.Close()
+	elevated, err := winTokenIsElevated(token)
+	return elevated, err == nil
 }

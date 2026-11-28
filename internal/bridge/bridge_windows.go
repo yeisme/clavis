@@ -146,6 +146,7 @@ var (
 	procSetClipboardData          = user32.NewProc("SetClipboardData")
 	procEnumClipboardFormats      = user32.NewProc("EnumClipboardFormats")
 	procGetClipboardFormatNameW   = user32.NewProc("GetClipboardFormatNameW")
+	procGetClipboardOwner         = user32.NewProc("GetClipboardOwner")
 	procIsClipboardFormatAvail    = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormatW  = user32.NewProc("RegisterClipboardFormatW")
 	procGetClipboardSequenceNum   = user32.NewProc("GetClipboardSequenceNumber")
@@ -931,14 +932,24 @@ func winForegroundApp() (AppIdentity, uintptr) {
 		return AppIdentity{}, 0
 	}
 	title := winWindowTitle(hwnd)
+	return AppIdentity{
+		ProcessName: winProcessNameForWindow(hwnd),
+		WindowTitle: title,
+	}, hwnd
+}
+
+func winProcessNameForWindow(hwnd uintptr) string {
+	if hwnd == 0 {
+		return ""
+	}
 	var pid uint32
 	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	if pid == 0 {
-		return AppIdentity{WindowTitle: title}, hwnd
+		return ""
 	}
 	hProc, _, _ := procOpenProcess(processQueryLimitedInformation, false, pid)
 	if hProc == 0 {
-		return AppIdentity{WindowTitle: title}, hwnd
+		return ""
 	}
 	defer windows.CloseHandle(windows.Handle(hProc))
 
@@ -946,14 +957,17 @@ func winForegroundApp() (AppIdentity, uintptr) {
 	size := uint32(len(buf))
 	r, _, _ := procQueryFullProcessImageName.Call(hProc, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
 	if r == 0 || size == 0 {
-		return AppIdentity{WindowTitle: title}, hwnd
+		return ""
 	}
-	fullPath := windows.UTF16ToString(buf[:size])
-	base := filepath.Base(fullPath)
-	return AppIdentity{
-		ProcessName: base,
-		WindowTitle: title,
-	}, hwnd
+	return filepath.Base(windows.UTF16ToString(buf[:size]))
+}
+
+func winClipboardOwnerInfo() (uintptr, string) {
+	owner, _, _ := procGetClipboardOwner.Call()
+	if owner == 0 {
+		return 0, ""
+	}
+	return owner, winProcessNameForWindow(owner)
 }
 
 func winWindowTitle(hwnd uintptr) string {
@@ -1385,12 +1399,13 @@ func winKeyNameToVK(name string) (uint16, bool) {
 }
 
 func (b *windowsBridge) OpenApp(ctx context.Context, target string) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cleaned, err := validateWinOpenAppTarget(target)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cleaned, err := validateWinOpenAppTarget(winOpenAppTargetPreset(target))
 	if err != nil {
 		return err
 	}
@@ -1668,6 +1683,9 @@ func (b *windowsBridge) PollClipboardCandidate(ctx context.Context) (*clipboard.
 		}
 	}
 	app, _ := winForegroundApp()
+	if isWinDefaultExcludedProcess(app.ProcessName) {
+		return nil, seq, nil
+	}
 	return &clipboard.CaptureCandidate{
 		Media:           clipboard.Media{Kind: kind},
 		Content:         text,

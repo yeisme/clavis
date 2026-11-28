@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -14,21 +15,102 @@ import (
 // on macOS, Linux, and Windows alike.
 
 const (
-	winVKShift    uint16 = 0x10
-	winVKLShift   uint16 = 0xA0
-	winVKRShift   uint16 = 0xA1
-	winCFBitmap          = 2
-	winCFMetafile        = 3
-	winCFPalette         = 9
-	winCFEnhMeta         = 14
-	winCFOwnerDisp       = 0x0080
-	winCFDSPText         = 0x0081
-	winCFDSPBitmap       = 0x0082
-	winCFDSPMeta         = 0x0083
-	winCFDSPEnhMeta      = 0x008E
-	winCFPrivateLo       = 0x0200
-	winCFGDIObjHi        = 0x03FF
+	winVKShift      uint16 = 0x10
+	winVKLShift     uint16 = 0xA0
+	winVKRShift     uint16 = 0xA1
+	winCFBitmap            = 2
+	winCFMetafile          = 3
+	winCFPalette           = 9
+	winCFEnhMeta           = 14
+	winCFOwnerDisp         = 0x0080
+	winCFDSPText           = 0x0081
+	winCFDSPBitmap         = 0x0082
+	winCFDSPMeta           = 0x0083
+	winCFDSPEnhMeta        = 0x008E
+	winCFPrivateLo         = 0x0200
+	winCFGDIObjHi          = 0x03FF
 )
+
+// winDefaultExcludedBundleIDs are process-name presets used by the Windows clipboard
+// bridge. Windows exposes an executable name where macOS exposes a bundle identifier.
+var winDefaultExcludedBundleIDs = []string{"1Password.exe", "KeePassXC.exe"}
+
+// normalizeWinProcessName canonicalizes a Windows executable or process path for matching.
+// It accepts either slash style so tests and diagnostics can use the same helper on any GOOS.
+func normalizeWinProcessName(name string) string {
+	s := strings.Trim(strings.TrimSpace(name), "\"")
+	s = strings.ReplaceAll(s, "\\", "/")
+	if slash := strings.LastIndexByte(s, '/'); slash >= 0 {
+		s = s[slash+1:]
+	}
+	return normalizeProcessName(s)
+}
+
+func isWinDefaultExcludedProcess(name string) bool {
+	norm := normalizeWinProcessName(name)
+	if norm == "" {
+		return false
+	}
+	for _, excluded := range winDefaultExcludedBundleIDs {
+		if norm == normalizeWinProcessName(excluded) {
+			return true
+		}
+	}
+	return false
+}
+
+// winOpenAppTargetPreset maps platform-neutral macOS bundle IDs that appear in shared
+// leader-key configs to the closest Windows executable target.
+func winOpenAppTargetPreset(target string) string {
+	trimmed := strings.TrimSpace(target)
+	switch strings.ToLower(trimmed) {
+	case "com.apple.terminal", "com.microsoft.windowsterminal":
+		return "wt.exe"
+	case "com.apple.finder":
+		return "explorer.exe"
+	case "com.microsoft.vscode":
+		return "code.exe"
+	case "com.google.chrome":
+		return "chrome.exe"
+	case "com.microsoft.edgenav", "com.microsoft.edge":
+		return "msedge.exe"
+	default:
+		return trimmed
+	}
+}
+
+type winUIPIDiagnosticState struct {
+	ForegroundElevated     bool
+	ForegroundKnown        bool
+	ClavisElevated         bool
+	ClavisKnown            bool
+	ClipboardOwner         uintptr
+	ClipboardOwnerElevated bool
+	ClipboardOwnerKnown    bool
+}
+
+// winUIPIDiagnosticHint turns elevation observations into an actionable diagnostic.
+// The helper is pure so wording and state combinations remain deterministic in tests.
+func winUIPIDiagnosticHint(state winUIPIDiagnosticState) string {
+	if state.ForegroundKnown && state.ClavisKnown && state.ForegroundElevated && !state.ClavisElevated {
+		return "foreground window is elevated; Windows UIPI may block input. Run Clavis as administrator or target a non-elevated window"
+	}
+	if state.ClipboardOwner != 0 && state.ClipboardOwnerKnown && state.ClavisKnown && state.ClipboardOwnerElevated != state.ClavisElevated {
+		return "clipboard owner is at a different elevation level; Windows UIPI may block clipboard access"
+	}
+	if state.ForegroundKnown && state.ForegroundElevated {
+		return "foreground window is elevated; Windows UIPI may block input"
+	}
+	return ""
+}
+
+func formatWinClipboardOwner(owner uintptr, processName string) (string, string) {
+	if owner == 0 {
+		return "", ""
+	}
+	window := fmt.Sprintf("0x%x", owner)
+	return window, strings.TrimSpace(processName)
+}
 
 // isWinShiftVK reports whether vk is any Shift virtual-key code.
 func isWinShiftVK(vk uint16) bool {
@@ -237,7 +319,7 @@ func isWinCopyProbeUnsafe(processName, className string, secure, selfApp bool) b
 	if secure || selfApp {
 		return true
 	}
-	norm := normalizeProcessName(processName)
+	norm := normalizeWinProcessName(processName)
 	if norm == "" {
 		return true
 	}

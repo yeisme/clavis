@@ -33,6 +33,7 @@ var (
 	procGetClipboardData          = modUser32.NewProc("GetClipboardData")
 	procRegisterClipboardFormatW  = modUser32.NewProc("RegisterClipboardFormatW")
 	procGetClipboardSequenceNum   = modUser32.NewProc("GetClipboardSequenceNumber")
+	procSetThreadDPIContext       = modUser32.NewProc("SetThreadDpiAwarenessContext")
 	procGetForegroundWindow       = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessId  = modUser32.NewProc("GetWindowThreadProcessId")
 	procCreateCompatibleDC        = modGDI32.NewProc("CreateCompatibleDC")
@@ -62,12 +63,16 @@ const (
 	biBitfields                    = 3
 	dibRGBColors                   = 0
 	cfDIB                          = 8
+	cfDIBV5                        = 17
 	processQueryLimitedInformation = 0x1000
+	maxWinCaptureClipboardBytes    = 512 << 20
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is the signed HANDLE value -4.
+	dpiAwarenessPerMonitorV2 = ^uintptr(3)
 
-	winSnipPollInterval       = 100 * time.Millisecond
-	winSnipAppearTimeout      = 2500 * time.Millisecond
-	winSnipDismissGrace       = 450 * time.Millisecond
-	winSnipDefaultMaxWait     = 60 * time.Second
+	winSnipPollInterval   = 100 * time.Millisecond
+	winSnipAppearTimeout  = 2500 * time.Millisecond
+	winSnipDismissGrace   = 450 * time.Millisecond
+	winSnipDefaultMaxWait = 60 * time.Second
 )
 
 type bitmapInfoHeader struct {
@@ -147,12 +152,18 @@ func (c *windowsCapturer) captureInteractiveWithRunner(ctx context.Context) (Res
 	if errors.Is(runErr, ErrCaptureUnavailable) {
 		return c.CaptureFull(ctx)
 	}
+	if runErr != nil {
+		// A runner error with no output is how the native URI handler reports Esc.
+		// Preserve that deterministic cancellation contract while surfacing errors
+		// when a partial output was actually produced.
+		if _, statErr := os.Stat(tmpPath); statErr != nil {
+			return Result{Cancelled: true}, nil
+		}
+		return Result{}, runErr
+	}
 	if _, statErr := os.Stat(tmpPath); statErr != nil {
 		// No image file produced (e.g. user pressed Esc to dismiss snip overlay).
 		return Result{Cancelled: true}, nil
-	}
-	if runErr != nil {
-		return Result{}, runErr
 	}
 	return readCapturedPNG(tmpPath)
 }
@@ -188,6 +199,9 @@ func (c *windowsCapturer) captureInteractiveNative(ctx context.Context) (Result,
 		case now := <-ticker.C:
 			if seq := winCaptureClipboardSeq(); seq != beforeSeq {
 				if pngBytes, w, h, ok := readWinClipboardImagePNG(); ok {
+					if err := waitCtx.Err(); err != nil {
+						return Result{}, err
+					}
 					return Result{
 						PNG:        pngBytes,
 						Width:      w,
@@ -195,8 +209,8 @@ func (c *windowsCapturer) captureInteractiveNative(ctx context.Context) (Result,
 						CapturedAt: now,
 					}, nil
 				}
-				// Clipboard changed to something else; keep watching only until grace/dismiss.
-				beforeSeq = seq
+				// Keep the previous sequence so a transient OpenClipboard contention or
+				// delayed DIB publication gets retried on the next poll.
 			}
 
 			if isWinSnipOverlayForeground() {
@@ -289,9 +303,11 @@ func readWinClipboardImagePNG() ([]byte, int, int, bool) {
 			}
 		}
 	}
-	if dib, ok := readWinClipboardHGlobalBytes(cfDIB); ok && len(dib) >= 40 {
-		if pngBytes, w, h, err := decodeWinDIBToPNG(dib); err == nil {
-			return pngBytes, w, h, true
+	for _, dibFormat := range []uintptr{cfDIB, cfDIBV5} {
+		if dib, ok := readWinClipboardHGlobalBytes(dibFormat); ok && len(dib) >= 40 {
+			if pngBytes, w, h, err := decodeWinDIBToPNG(dib); err == nil {
+				return pngBytes, w, h, true
+			}
 		}
 	}
 	return nil, 0, 0, false
@@ -308,7 +324,7 @@ func readWinClipboardHGlobalBytes(fmtID uintptr) ([]byte, bool) {
 	}
 	defer procGlobalUnlock.Call(h)
 	sz, _, _ := procGlobalSize.Call(h)
-	if sz == 0 {
+	if sz == 0 || sz > maxWinCaptureClipboardBytes {
 		return nil, false
 	}
 	out := make([]byte, sz)
@@ -321,11 +337,15 @@ func decodeWinDIBToPNG(dib []byte) ([]byte, int, int, error) {
 		return nil, 0, 0, errors.New("windows capture: truncated DIB header")
 	}
 	hdrSize := int(binary.LittleEndian.Uint32(dib[0:4]))
-	w := int(int32(binary.LittleEndian.Uint32(dib[4:8])))
-	rawH := int(int32(binary.LittleEndian.Uint32(dib[8:12])))
+	rawW := int32(binary.LittleEndian.Uint32(dib[4:8]))
+	rawH := int32(binary.LittleEndian.Uint32(dib[8:12]))
+	if rawH == -1<<31 {
+		return nil, 0, 0, errors.New("windows capture: invalid DIB height")
+	}
+	w := int(rawW)
 	bitCount := int(binary.LittleEndian.Uint16(dib[14:16]))
 	compression := binary.LittleEndian.Uint32(dib[16:20])
-	if hdrSize < 40 || w <= 0 || rawH == 0 {
+	if hdrSize < 40 || rawW <= 0 || rawH == 0 {
 		return nil, 0, 0, errors.New("windows capture: invalid DIB dimensions")
 	}
 	if bitCount != 24 && bitCount != 32 {
@@ -335,7 +355,7 @@ func decodeWinDIBToPNG(dib []byte) ([]byte, int, int, error) {
 		return nil, 0, 0, fmt.Errorf("windows capture: unsupported DIB compression %d", compression)
 	}
 	topDown := rawH < 0
-	h := rawH
+	h := int(rawH)
 	if h < 0 {
 		h = -h
 	}
@@ -344,10 +364,12 @@ func decodeWinDIBToPNG(dib []byte) ([]byte, int, int, error) {
 		pixelOffset += 12
 	}
 	bytesPerPixel := bitCount / 8
-	rowStride := ((w*bitCount + 31) / 32) * 4
-	if pixelOffset+rowStride*h > len(dib) {
+	rowBits := int64(w) * int64(bitCount)
+	rowStride64 := ((rowBits + 31) / 32) * 4
+	if rowStride64 <= 0 || rowStride64 > int64(len(dib)) || int64(pixelOffset)+rowStride64*int64(h) > int64(len(dib)) {
 		return nil, 0, 0, errors.New("windows capture: truncated DIB pixels")
 	}
+	rowStride := int(rowStride64)
 
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
@@ -389,26 +411,28 @@ func (c *windowsCapturer) CaptureFull(ctx context.Context) (Result, error) {
 		if err := c.runner.Run(ctx, "gdi-capture", tmpPath); err != nil {
 			return Result{}, err
 		}
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		return readCapturedPNG(tmpPath)
 	}
+
+	restoreDPI := enterWinPerMonitorDPI()
+	defer restoreDPI()
 
 	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
 	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
 	vw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
 	vh, _, _ := procGetSystemMetrics.Call(smCYVirtualScreen)
-
-	x := int(int32(vx))
-	y := int(int32(vy))
-	w := int(int32(vw))
-	h := int(int32(vh))
-	if w <= 0 || h <= 0 {
-		x, y = 0, 0
-		sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
-		sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
-		w, h = int(int32(sw)), int(int32(sh))
+	sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
+	sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
+	x, y, w, h, boundsErr := winCaptureBounds(int32(vx), int32(vy), int32(vw), int32(vh), int32(sw), int32(sh))
+	if boundsErr != nil {
+		return Result{}, boundsErr
 	}
-	if w <= 0 || h <= 0 {
-		return Result{}, ErrCaptureUnavailable
+	pixelBytes, err := winCapturePixelBytes(w, h)
+	if err != nil {
+		return Result{}, err
 	}
 
 	screenDC, _, _ := procGetDC.Call(0)
@@ -436,6 +460,9 @@ func (c *windowsCapturer) CaptureFull(ctx context.Context) (Result, error) {
 	if ok == 0 {
 		return Result{}, fmt.Errorf("windows capture: BitBlt failed: %v", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 
 	hdr := bitmapInfoHeader{
 		biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
@@ -445,7 +472,7 @@ func (c *windowsCapturer) CaptureFull(ctx context.Context) (Result, error) {
 		biBitCount:    32,
 		biCompression: biRGB,
 	}
-	pixels := make([]byte, w*h*4)
+	pixels := make([]byte, pixelBytes)
 	lines, _, err := procGetDIBits.Call(
 		memDC,
 		bmp,
@@ -481,4 +508,38 @@ func (c *windowsCapturer) CaptureFull(ctx context.Context) (Result, error) {
 		Height:     h,
 		CapturedAt: time.Now(),
 	}, nil
+}
+
+// enterWinPerMonitorDPI makes virtual-screen metrics and GDI coordinates use physical
+// pixels on mixed-DPI desktops. Older Windows versions simply leave the thread context alone.
+func enterWinPerMonitorDPI() func() {
+	if err := procSetThreadDPIContext.Find(); err != nil {
+		return func() {}
+	}
+	previous, _, _ := procSetThreadDPIContext.Call(dpiAwarenessPerMonitorV2)
+	if previous == 0 {
+		return func() {}
+	}
+	return func() { procSetThreadDPIContext.Call(previous) }
+}
+
+func winCapturePixelBytes(w, h int) (int, error) {
+	if w <= 0 || h <= 0 {
+		return 0, errors.New("windows capture: invalid dimensions")
+	}
+	if w > int(^uint(0)>>1)/4/h {
+		return 0, errors.New("windows capture: dimensions are too large")
+	}
+	return w * h * 4, nil
+}
+
+func winCaptureBounds(vx, vy, vw, vh, primaryW, primaryH int32) (int, int, int, int, error) {
+	x, y, w, h := int(vx), int(vy), int(vw), int(vh)
+	if w <= 0 || h <= 0 {
+		x, y, w, h = 0, 0, int(primaryW), int(primaryH)
+	}
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, 0, ErrCaptureUnavailable
+	}
+	return x, y, w, h, nil
 }
