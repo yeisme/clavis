@@ -31,8 +31,10 @@ type DictionaryWatcher struct {
 	hashFile     func(string) ([32]byte, error)
 	mu           sync.Mutex
 	running      bool
+	starting     bool
 	cancel       context.CancelFunc
 	done         chan struct{}
+	startDone    chan struct{}
 }
 
 type DictionaryWatcherOption func(*DictionaryWatcher)
@@ -114,46 +116,88 @@ func (w *DictionaryWatcher) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	watchCtx, cancel := context.WithCancel(ctx)
+	startDone := make(chan struct{})
+	w.mu.Lock()
+	if w.running || w.starting {
+		w.mu.Unlock()
+		cancel()
+		return os.ErrExist
+	}
+	w.starting = true
+	w.cancel = cancel
+	w.startDone = startDone
+	w.mu.Unlock()
+	finishStarting := func() {
+		w.mu.Lock()
+		if w.startDone == startDone {
+			w.starting = false
+			w.startDone = nil
+			w.cancel = nil
+			close(startDone)
+		}
+		w.mu.Unlock()
+	}
 	// Establish the baseline before returning from Start. If this happens in the
 	// goroutine, a caller can write a dictionary immediately after Start and have
 	// that write mistaken for the initial state, losing the first callback.
 	baseline, err := w.snapshot(nil)
 	if err != nil {
+		cancel()
+		finishStarting()
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := watchCtx.Err(); err != nil {
+		finishStarting()
 		return err
 	}
 	w.mu.Lock()
-	if w.running {
+	if !w.starting || w.startDone != startDone || watchCtx.Err() != nil {
 		w.mu.Unlock()
+		cancel()
+		finishStarting()
+		if err := watchCtx.Err(); err != nil {
+			return err
+		}
 		return os.ErrExist
 	}
-	watchCtx, cancel := context.WithCancel(ctx)
-	w.running, w.cancel, w.done = true, cancel, make(chan struct{})
+	w.running, w.starting, w.cancel, w.done = true, false, cancel, make(chan struct{})
 	done := w.done
+	w.startDone = nil
+	close(startDone)
 	w.mu.Unlock()
-	go func() { defer close(done); defer w.markStopped(); w.run(watchCtx, baseline) }()
+	go func() { defer w.finish(done); w.run(watchCtx, baseline) }()
 	return nil
 }
 
 func (w *DictionaryWatcher) Stop() {
-	w.mu.Lock()
-	cancel, done := w.cancel, w.done
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
+	for {
+		w.mu.Lock()
+		cancel, done, startDone := w.cancel, w.done, w.startDone
+		w.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if startDone != nil {
+			<-startDone
+			continue
+		}
+		if done != nil {
+			<-done
+		}
+		return
 	}
 }
 
 func (w *DictionaryWatcher) Done() <-chan struct{} { w.mu.Lock(); defer w.mu.Unlock(); return w.done }
 
-func (w *DictionaryWatcher) markStopped() {
+func (w *DictionaryWatcher) finish(done chan struct{}) {
 	w.mu.Lock()
-	w.running, w.cancel = false, nil
+	if w.done == done {
+		close(done)
+		w.running = false
+		w.cancel = nil
+	}
 	w.mu.Unlock()
 }
 
@@ -166,7 +210,7 @@ func (w *DictionaryWatcher) run(ctx context.Context, prev map[string]dictionaryD
 		select {
 		case <-ctx.Done():
 			if timer != nil {
-				timer.Stop()
+				stopTimer(timer)
 			}
 			return
 		case <-ticker.C:
@@ -188,17 +232,18 @@ func (w *DictionaryWatcher) run(ctx context.Context, prev map[string]dictionaryD
 			if timer == nil {
 				timer = time.NewTimer(w.debounce)
 			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
+				stopTimer(timer)
 				timer.Reset(w.debounce)
 			}
 			debounce = timer.C
 		case <-debounce:
 			debounce = nil
+			if ctx.Err() != nil {
+				if timer != nil {
+					stopTimer(timer)
+				}
+				return
+			}
 			w.fire()
 		}
 	}

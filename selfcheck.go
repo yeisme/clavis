@@ -10,14 +10,136 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/plugins/sqlite"
 	"github.com/yeisme/clavis/internal/bridge"
 	"github.com/yeisme/clavis/internal/daemon"
 	"github.com/yeisme/clavis/internal/diag"
 	"github.com/yeisme/clavis/internal/secrets"
+	"github.com/yeisme/clavis/internal/storage"
 	"github.com/yeisme/clavis/pkg/core/config"
 	"github.com/yeisme/clavis/pkg/core/ime"
 	"github.com/yeisme/clavis/pkg/core/inputengine"
 )
+
+type releaseDrillResult struct {
+	config       config.ClavisConfig
+	configFiles  int
+	migration    int
+	schema       int
+	dictionaryOK bool
+	permissions  string
+}
+
+// runReleaseDrill exercises the first-run paths in an isolated temporary
+// directory. It intentionally never uses resolveConfigDir, so release checks
+// cannot create or migrate files under the user's real configuration directory.
+func runReleaseDrill() (releaseDrillResult, error) {
+	var result releaseDrillResult
+	tmpDir, err := os.MkdirTemp("", "clavis-release-drill-*")
+	if err != nil {
+		return result, fmt.Errorf("create release drill directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	configDir := filepath.Join(tmpDir, "config")
+	store := config.NewConfigStore(configDir)
+	result.config, err = store.LoadOrInitialize()
+	if err != nil {
+		return result, fmt.Errorf("initialize isolated config: %w", err)
+	}
+	entries, err := os.ReadDir(configDir)
+	if err != nil {
+		return result, fmt.Errorf("inspect isolated config: %w", err)
+	}
+	result.configFiles = len(entries)
+	if result.configFiles == 0 {
+		return result, fmt.Errorf("isolated config initialization produced no files")
+	}
+
+	dbPath := filepath.Join(tmpDir, "clipboard.db")
+	db, err := sqlite.Open(context.Background(), dbPath, sqlite.OpenOptions{})
+	if err != nil {
+		return result, fmt.Errorf("open isolated sqlite database: %w", err)
+	}
+	report, migrateErr := storage.Migrate(context.Background(), db, storage.DBKindApp, storage.MigrationOptions{
+		DBPath:      dbPath,
+		AllowCreate: true,
+	})
+	if migrateErr != nil {
+		_ = db.Close()
+		return result, fmt.Errorf("migrate isolated sqlite database: %w", migrateErr)
+	}
+	result.schema = report.To
+	result.migration = len(report.Applied)
+	if result.migration == 0 {
+		_ = db.Close()
+		return result, fmt.Errorf("isolated sqlite migration applied no steps")
+	}
+	if err := storage.ValidateSchema(context.Background(), db, storage.DBKindApp, result.schema); err != nil {
+		_ = db.Close()
+		return result, fmt.Errorf("validate isolated sqlite schema: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return result, fmt.Errorf("close isolated sqlite database: %w", err)
+	}
+
+	dictDir := filepath.Join(tmpDir, "dicts")
+	if err := os.MkdirAll(dictDir, 0o700); err != nil {
+		return result, fmt.Errorf("create isolated dictionary directory: %w", err)
+	}
+	compiled, err := ime.CompileRimeDict(strings.NewReader("---\nname: release-drill\n...\n发布自检词\tfa bu zi jian ci\t100\n"))
+	if err != nil {
+		return result, fmt.Errorf("compile isolated dictionary: %w", err)
+	}
+	dictPath := filepath.Join(dictDir, "release.clvdict")
+	if err := os.WriteFile(dictPath, compiled.Bytes(), 0o600); err != nil {
+		return result, fmt.Errorf("write isolated dictionary: %w", err)
+	}
+	dict, err := inputengine.LoadDictionaryWithDiagnostics([]string{dictPath}, filepath.Join(tmpDir, "dict-cache"), nil)
+	if err != nil {
+		return result, fmt.Errorf("load isolated dictionary: %w", err)
+	}
+	if dict == nil {
+		return result, fmt.Errorf("load isolated dictionary returned nil")
+	}
+	foundWord := false
+	dict.LookupPhrases([]string{"fa", "bu", "zi", "jian", "ci"}, func(word string) bool {
+		if word == "发布自检词" {
+			foundWord = true
+		}
+		return !foundWord
+	})
+	if !foundWord {
+		return result, fmt.Errorf("isolated dictionary lookup did not find probe word")
+	}
+	result.dictionaryOK = true
+
+	br := bridge.NewHostService(
+		bridge.WithTriggerConfig(result.config.Main.Trigger),
+		bridge.WithKeymapConfig(result.config.Main.Keymap),
+		bridge.WithIMEConfig(result.config.Main.IME, result.config.IMERules),
+	)
+	_ = br.Capabilities()
+	perm, permErr := br.Permissions(context.Background())
+	switch {
+	case permErr != nil:
+		result.permissions = "error"
+	case perm.Granted:
+		result.permissions = "granted"
+	default:
+		result.permissions = "not-granted"
+	}
+	return result, nil
+}
+
+func formatReleaseDrill(result releaseDrillResult) string {
+	dictionary := "failed"
+	if result.dictionaryOK {
+		dictionary = "ok"
+	}
+	return fmt.Sprintf("release drill: config-files=%d migrations=%d schema=%d dictionary=%s permissions=%s",
+		result.configFiles, result.migration, result.schema, dictionary, result.permissions)
+}
 
 // hasSelfCheckFlag reports whether --self-check is present before any "--" terminator.
 func hasSelfCheckFlag(args []string) bool {
@@ -182,6 +304,13 @@ func runSelfCheck(w io.Writer) error {
 		len(cfg.Prompts.Items), cfg.Prompts.DefaultOptimizerPreset, cfg.Prompts.InlineOptimizePrefix)
 	fmt.Fprintf(w, "components: %d widgets, %d sources, %d scripts\n",
 		len(cfg.Components.Widgets), len(cfg.Components.Sources), len(cfg.Components.Scripts))
+
+	drill, err := runReleaseDrill()
+	if err != nil {
+		fmt.Fprintf(w, "release drill: failed: %v\n", err)
+		return err
+	}
+	fmt.Fprintln(w, formatReleaseDrill(drill))
 
 	fmt.Fprintln(w, "self-check ok")
 	return nil

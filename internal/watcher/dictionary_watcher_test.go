@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -237,4 +238,65 @@ func TestDictionaryWatcherExtraCustomDictPathsAndExplicitConfigDir(t *testing.T)
 		t.Fatal(err)
 	}
 	waitForCount(t, &changes, 4)
+}
+
+func TestDictionaryWatcherConcurrentLifecycleAndPathUpdatesStress(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(t.TempDir(), "first.dict.yaml")
+	second := filepath.Join(t.TempDir(), "second.dict.yaml")
+	w := NewDictionaryWatcher(dir, func() {},
+		WithDictionaryPollInterval(2*time.Millisecond),
+		WithDictionaryDebounce(2*time.Millisecond),
+		WithDictionaryExtraPaths(first))
+	ctx := context.Background()
+
+	for iteration := 0; iteration < 30; iteration++ {
+		var wg sync.WaitGroup
+		for worker := 0; worker < 8; worker++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				switch worker % 3 {
+				case 0:
+					_ = w.Start(ctx)
+				case 1:
+					w.Stop()
+				default:
+					if worker%2 == 0 {
+						w.SetExtraPaths([]string{first, second})
+					} else {
+						w.SetExtraPaths([]string{second})
+					}
+				}
+			}(worker)
+		}
+		wg.Wait()
+		w.Stop()
+	}
+
+	if done := w.Done(); done != nil {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("dictionary watcher did not settle after concurrent lifecycle stress")
+		}
+	}
+}
+
+func TestDictionaryWatcherCancelsPendingDebounceWithoutCallback(t *testing.T) {
+	dir := t.TempDir()
+	var changes atomic.Int32
+	w := NewDictionaryWatcher(dir, func() { changes.Add(1) },
+		WithDictionaryPollInterval(2*time.Millisecond),
+		WithDictionaryDebounce(200*time.Millisecond))
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	writeFileAtomic(t, filepath.Join(dir, "pending.clvdict"), []byte("pending"))
+	time.Sleep(20 * time.Millisecond)
+	w.Stop()
+	time.Sleep(250 * time.Millisecond)
+	if got := changes.Load(); got != 0 {
+		t.Fatalf("pending debounce fired after Stop: callback count=%d", got)
+	}
 }

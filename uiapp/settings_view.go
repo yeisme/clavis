@@ -542,7 +542,9 @@ func (a *AppController) renderAIKeychainCard(
 func (a *AppController) renderSettingsPermissionsSection(c *ui.Context, theme *ui.Theme, diag DiagnosticsSnapshot) {
 	settingsEditorCard(c, theme, i18n.T("settings.card.permissions"), func() {
 		svc := c.Services()
-		renderPermRow(c, theme, i18n.T("settings.perm.accessibility"), diag.Permissions.Accessibility, func() {
+		// The same one-line purposes as the first-run guide: what each
+		// permission is for, hence what stops working without it.
+		renderPermRow(c, theme, i18n.T("settings.perm.accessibility"), i18n.T("onboarding.perm.why_accessibility"), diag.Permissions.Accessibility, func() {
 			go func() {
 				_, _ = a.PromptPermission("accessibility")
 				svc.Invalidate()
@@ -551,7 +553,7 @@ func (a *AppController) renderSettingsPermissionsSection(c *ui.Context, theme *u
 			_ = a.OpenPermissionSettings("accessibility")
 		})
 
-		renderPermRow(c, theme, i18n.T("settings.perm.input_monitoring"), diag.Permissions.InputMonitoring, func() {
+		renderPermRow(c, theme, i18n.T("settings.perm.input_monitoring"), i18n.T("onboarding.perm.why_input_monitoring"), diag.Permissions.InputMonitoring, func() {
 			go func() {
 				_, _ = a.PromptPermission("input_monitoring")
 				svc.Invalidate()
@@ -560,14 +562,15 @@ func (a *AppController) renderSettingsPermissionsSection(c *ui.Context, theme *u
 			_ = a.OpenPermissionSettings("input_monitoring")
 		})
 
-		renderPermStateRow(c, theme, i18n.T("settings.perm.screen_recording"), diag.Permissions.ScreenRecording, diag.Permissions.Details["screenRecording"], func() {
-			go func() {
-				_, _ = a.PromptPermission("screen_recording")
-				svc.Invalidate()
-			}()
-		}, func() {
-			_ = a.OpenPermissionSettings("screen_recording")
-		})
+		renderPermStateRow(c, theme, i18n.T("settings.perm.screen_recording"), i18n.T("onboarding.perm.why_screen_recording"),
+			screenRecordingGranted(diag.Permissions), diag.Permissions.Details["screenRecording"], func() {
+				go func() {
+					_, _ = a.PromptPermission("screen_recording")
+					svc.Invalidate()
+				}()
+			}, func() {
+				_ = a.OpenPermissionSettings("screen_recording")
+			})
 	})
 
 	ui.Grid(c).Columns(settingsTwoColumns(c)).Gap(10).FillWidth().Children(func() {
@@ -690,49 +693,55 @@ func (a *AppController) renderSettingsConfigsSection(c *ui.Context, theme *ui.Th
 func renderPermRow(
 	c *ui.Context,
 	theme *ui.Theme,
-	label string,
+	label, purpose string,
 	granted bool,
 	onPrompt func(),
 	onOpenSettings func(),
 ) {
-	renderPermStateRow(c, theme, label, granted, "", onPrompt, onOpenSettings)
+	renderPermStateRow(c, theme, label, purpose, granted, "", onPrompt, onOpenSettings)
 }
 
+// renderPermStateRow is one permission: its name and what it is for, its state
+// and, while it is not granted (or not known to be), the actions that grant it.
+// A granted permission has nothing to prompt for, so it shows no buttons.
 func renderPermStateRow(
 	c *ui.Context,
 	theme *ui.Theme,
-	label string,
+	label, purpose string,
 	granted bool,
 	state string,
 	onPrompt func(),
 	onOpenSettings func(),
 ) {
+	ps := permissionStateOf(granted, state)
 	statusText := i18n.T("settings.perm.not_granted")
 	statusColor := theme.Warning
-	state = strings.ToLower(strings.TrimSpace(state))
-	unknown := !granted && (state == "unknown" || state == "unsupported")
-	notRequired := state == "not_required"
-	if granted {
-		statusText = i18n.T("settings.perm.granted")
-		statusColor = theme.Success
-	} else if notRequired {
-		statusText = i18n.T("settings.perm.not_required")
-		statusColor = theme.TextMuted
-	} else if unknown {
-		statusText = i18n.T("settings.perm.unknown")
-		statusColor = theme.Warning
+	switch ps {
+	case permGranted:
+		statusText, statusColor = i18n.T("settings.perm.granted"), theme.Success
+	case permNotRequired:
+		statusText, statusColor = i18n.T("settings.perm.not_required"), theme.TextMuted
+	case permUnknown:
+		statusText, statusColor = i18n.T("settings.perm.unknown"), theme.Warning
 	}
-	ui.Row(c).Key("perm:" + label).FillWidth().Height(controlHeight).Gap(space8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).FontSize(typeBody).TextColor(theme.Text).SingleLine().Grow(1)
-		kitStatusDot(c, statusColor, false)
-		ui.Text(c, statusText).FontSize(typeLabel).FontWeight(600).TextColor(statusColor).SingleLine()
-		if ui.Button(c, i18n.T("settings.perm.prompt")).Key("prompt:"+label).Clicked() && onPrompt != nil {
-			onPrompt()
-		}
-		if !granted && !notRequired {
-			if ui.Button(c, i18n.T("settings.perm.open_settings")).Key("settings:"+label).Clicked() && onOpenSettings != nil {
-				onOpenSettings()
+	// The purpose sits under the row at full width: beside the buttons it would
+	// get a sliver of the narrowest Settings window and wrap to three lines.
+	ui.Column(c).Key("perm:" + label).FillWidth().Gap(space2).Children(func() {
+		ui.Row(c).FillWidth().Height(controlHeight).Gap(space8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, label).FontSize(typeBody).TextColor(theme.Text).SingleLine().Grow(1)
+			kitStatusDot(c, statusColor, false)
+			ui.Text(c, statusText).FontSize(typeLabel).FontWeight(600).TextColor(statusColor).SingleLine()
+			if ps == permDenied || ps == permUnknown {
+				if ui.Button(c, i18n.T("settings.perm.prompt")).Key("prompt:"+label).Clicked() && onPrompt != nil {
+					onPrompt()
+				}
+				if ui.Button(c, i18n.T("settings.perm.open_settings")).Key("settings:"+label).Clicked() && onOpenSettings != nil {
+					onOpenSettings()
+				}
 			}
+		})
+		if purpose != "" {
+			settingsHint(c, theme, purpose)
 		}
 	})
 }

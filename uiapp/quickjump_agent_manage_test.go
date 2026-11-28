@@ -106,7 +106,7 @@ func TestAgentManageGatedControlsAndManagement2x3Hub(t *testing.T) {
 	})
 	t.Cleanup(ctrl.Close)
 
-	waitUntil(t, 5*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		sessions, _ := ctrl.cachedAgentData()
 		return len(sessions) > 0 && len(ctrl.cachedAgentWorkspaces()) > 0
 	}, "live herdr session & workspace loaded")
@@ -133,7 +133,7 @@ func TestAgentManageGatedControlsAndManagement2x3Hub(t *testing.T) {
 
 	// Render TabAgent Workbench & Management Hub 2x3 grid + Leader Quick Tools.
 	ctrl.Dispatch(engine.Event{Type: engine.EventOpenOmnibox, Tab: config.TabAgent})
-	waitUntil(t, 2*time.Second, func() bool { return !ctrl.agentRefreshing() }, "tab agent settled")
+	waitUntil(t, agentSettleTimeout, func() bool { return !ctrl.agentRefreshing() }, "tab agent settled")
 	w, h := PreferredCapsuleSize(engine.PhaseOmnibox, ctrl.Config().Main.Appearance)
 	tt := ui.NewTester(ctrl.CapsuleView, w, h)
 	tt.Frame()

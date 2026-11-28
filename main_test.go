@@ -63,9 +63,12 @@ func TestRunSmokeCheck_OutputAndNoUserConfigMutation(t *testing.T) {
 	}
 
 	got := strings.TrimSpace(out.String())
-	wantPrefix := "Clavis smoke-check ok (leader=right_option, os=" + runtime.GOOS + ", arch=" + runtime.GOARCH + ")"
-	if got != wantPrefix {
-		t.Fatalf("smoke-check output = %q, want %q", got, wantPrefix)
+	wantPrefix := "Clavis smoke-check ok (leader=right_option, os=" + runtime.GOOS + ", arch=" + runtime.GOARCH + ", release drill:"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("smoke-check output = %q, want prefix %q", got, wantPrefix)
+	}
+	if !strings.Contains(got, "schema=5") || !strings.Contains(got, "dictionary=ok") || !strings.Contains(got, "permissions=") {
+		t.Fatalf("smoke-check did not report isolated release drill: %q", got)
 	}
 
 	userCfgDir := filepath.Join(fakeHome, ".config", "clavis")

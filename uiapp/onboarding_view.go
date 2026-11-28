@@ -44,10 +44,62 @@ type onboardingState struct {
 	hooks OnboardingHooks
 	// leaderSeen is set once a Leader (or double-tap) trigger arrived.
 	leaderSeen bool
-	// relaunchNeeded: every permission is granted, yet the keyboard monitor
-	// failed to start; a new process would start it.
+	// relaunchNeeded: Accessibility and Input Monitoring are granted, yet the
+	// keyboard monitor failed to start; a new process would start it.
 	relaunchNeeded bool
 	launchAgentErr string
+	// guiding holds the permissions whose System Settings guide is open right
+	// now; guided those whose guide has been open and closed at least once.
+	guiding, guided permBits
+}
+
+// permBits is a set of the permissions the guide asks for.
+type permBits uint8
+
+const (
+	permAccessibility permBits = 1 << iota
+	permInputMonitoring
+	permScreenRecording
+)
+
+// permBit maps a GuidePermission kind to its bit; an unknown kind maps to 0.
+func permBit(kind string) permBits {
+	switch kind {
+	case "accessibility":
+		return permAccessibility
+	case "input_monitoring":
+		return permInputMonitoring
+	case "screen_recording":
+		return permScreenRecording
+	}
+	return 0
+}
+
+// permState is how one permission reads to the user.
+type permState int
+
+const (
+	permDenied      permState = iota // not granted
+	permGranted                      // granted
+	permUnknown                      // the system could not say (or "unsupported")
+	permNotRequired                  // this platform never asks for it
+)
+
+// permissionStateOf classifies a permission from the bridge's flag and the
+// optional detail it publishes ("denied", "unknown", "not_required", …).
+// Granted wins over any detail. Onboarding and Settings share it so the two
+// never disagree about what a permission's state is.
+func permissionStateOf(granted bool, detail string) permState {
+	if granted {
+		return permGranted
+	}
+	switch strings.ToLower(strings.TrimSpace(detail)) {
+	case "not_required":
+		return permNotRequired
+	case "unknown", "unsupported":
+		return permUnknown
+	}
+	return permDenied
 }
 
 // onboardingGuideTimeout bounds how long a permission guide waits for the
@@ -94,10 +146,10 @@ func (a *AppController) noteOnboardingLeader() {
 }
 
 // GuidePermission takes the user to the system settings page that grants
-// kind ("accessibility", "input_monitoring"). A bridge with a guide (macOS:
-// a panel under System Settings with the app to drag into the list) waits
-// there until the permission is granted or the user leaves; others only
-// open the page. The permission status is refreshed afterwards.
+// kind ("accessibility", "input_monitoring" or "screen_recording"). A bridge
+// with a guide (macOS: a panel under System Settings with the app to drag into
+// the list) waits there until the permission is granted or the user leaves;
+// others only open the page. The permission status is refreshed afterwards.
 func (a *AppController) GuidePermission(ctx context.Context, kind string) (host.PermissionStatus, error) {
 	a.mu.Lock()
 	br := a.Bridge
@@ -111,11 +163,51 @@ func (a *AppController) GuidePermission(ctx context.Context, kind string) (host.
 	default:
 		err = br.OpenPermissionSettings(kind)
 	}
+	if a.closing() {
+		// Close cancelled the guide: nobody is left to refresh or repaint for.
+		return host.PermissionStatus{}, ctx.Err()
+	}
 	st, refreshErr := a.RefreshPermissions(context.Background())
 	if err == nil || ctx.Err() != nil {
 		err = refreshErr
 	}
 	return st, err
+}
+
+// closing reports whether Close has begun: it cancels the life context before
+// it sets the closed flag, and either means the controller is going away.
+func (a *AppController) closing() bool { return a.lifeCtx().Err() != nil || a.isClosed() }
+
+// beginPermissionGuide opens kind's System Settings guide in the background.
+// The guide can wait minutes for the user, so the row shows it as in progress
+// and a second request while it is open starts nothing: it used to start
+// another guide on top of the first. Close cancels the guide. When it closes
+// the permission is marked guided, which is what lets the guide suggest a
+// restart if the status still has not changed. It reports whether it started
+// a guide.
+func (a *AppController) beginPermissionGuide(kind string) bool {
+	bit := permBit(kind)
+	a.mu.Lock()
+	if bit == 0 || a.onboarding.guiding&bit != 0 {
+		a.mu.Unlock()
+		return false
+	}
+	a.onboarding.guiding |= bit
+	a.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(a.lifeCtx(), onboardingGuideTimeout)
+		defer cancel()
+		_, _ = a.GuidePermission(ctx, kind)
+		a.mu.Lock()
+		a.onboarding.guiding &^= bit
+		a.onboarding.guided |= bit
+		onRepaint := a.OnRepaint
+		a.mu.Unlock()
+		if onRepaint != nil && !a.closing() {
+			onRepaint()
+		}
+	}()
+	return true
 }
 
 // onboardingAsksPermissions reports whether goos makes the user grant
@@ -154,7 +246,14 @@ func (a *AppController) renderOnboarding(c *ui.Context, goos string) {
 	a.mu.Unlock()
 
 	perms := diag.Permissions
-	granted := !onboardingAsksPermissions(goos) || perms.Accessibility && perms.InputMonitoring && screenRecordingGranted(perms)
+	asks := onboardingAsksPermissions(goos)
+	// The Leader key and the keyboard monitor need only Accessibility and
+	// Input Monitoring; Screen Recording gates screenshots, OCR and Ask AI. Keep
+	// the two apart, so a missing Screen Recording grant does not mark a working
+	// Leader key as blocked. The guide as a whole (rail, Get Started) still
+	// wants all three, as the host does (permissionsRequiredMissing).
+	keyboardGranted := !asks || perms.Accessibility && perms.InputMonitoring
+	granted := keyboardGranted && (!asks || screenRecordingGranted(perms))
 	ready := granted && diag.MonitorRunning
 	_, aiConfigured, _ := aiKeySourceSummary(cfg.Main.AI.ActiveProfile(), apiKeySource)
 	launchInstalled := goos == "darwin" && st.hooks.LaunchAgentInstalled != nil && st.hooks.LaunchAgentInstalled()
@@ -168,7 +267,7 @@ func (a *AppController) renderOnboarding(c *ui.Context, goos string) {
 					renderOnboardingRail(c, theme, granted, st.leaderSeen, ready, step4Done)
 					ui.Column(c).FillWidth().Grow(1).Gap(space12).Children(func() {
 						a.renderOnboardingPermissions(c, theme, goos, diag, st, ready)
-						a.renderOnboardingLeader(c, theme, cfg, goos, st.leaderSeen, granted, diag.MonitorRunning)
+						a.renderOnboardingLeader(c, theme, cfg, goos, st.leaderSeen, keyboardGranted, diag.MonitorRunning)
 						renderOnboardingShortcuts(c, theme, cfg, goos)
 						a.renderOnboardingReadyStep(c, theme, cfg, goos, st, apiKeySource, aiTestStatus, aiTestMsg, step4Done)
 					})
@@ -245,7 +344,8 @@ func onboardingNote(c *ui.Context, theme *ui.Theme, icon string, color ui.Color,
 }
 
 // renderOnboardingPermissions is step 1: each permission with what it is
-// for and its live status; once granted, whether the keyboard monitor runs.
+// for and its live status; once the keyboard permissions are granted, whether
+// the keyboard monitor runs.
 func (a *AppController) renderOnboardingPermissions(c *ui.Context, theme *ui.Theme, goos string, diag DiagnosticsSnapshot, st onboardingState, done bool) {
 	onboardingStep(c, theme, 1, i18n.T("onboarding.step.permissions"), done, func() {
 		if !onboardingAsksPermissions(goos) {
@@ -257,6 +357,7 @@ func (a *AppController) renderOnboardingPermissions(c *ui.Context, theme *ui.The
 			return
 		}
 		perms := diag.Permissions
+		screenGranted := screenRecordingGranted(perms)
 		// The one accent button is the next permission to grant.
 		next := ""
 		switch {
@@ -264,90 +365,137 @@ func (a *AppController) renderOnboardingPermissions(c *ui.Context, theme *ui.The
 			next = "accessibility"
 		case !perms.InputMonitoring:
 			next = "input_monitoring"
-		case !screenRecordingGranted(perms):
+		case !screenGranted:
 			next = "screen_recording"
 		}
-		kitCard(c, theme, cardInset, func() {
-			a.onboardingPermRow(c, theme, "accessibility", i18n.T("settings.perm.accessibility"),
-				i18n.T("onboarding.perm.why_accessibility"), perms.Accessibility, next == "accessibility", "")
-		})
-		kitDivider(c, theme)
-		kitCard(c, theme, cardInset, func() {
-			a.onboardingPermRow(c, theme, "input_monitoring", i18n.T("settings.perm.input_monitoring"),
-				i18n.T("onboarding.perm.why_input_monitoring"), perms.InputMonitoring, next == "input_monitoring", "")
-		})
-		kitDivider(c, theme)
-		kitCard(c, theme, cardInset, func() {
-			a.onboardingPermRow(c, theme, "screen_recording", i18n.T("settings.perm.screen_recording"),
-				i18n.T("onboarding.perm.why_screen_recording"), screenRecordingGranted(perms), next == "screen_recording", perms.Details["screenRecording"])
-		})
-		if !perms.Accessibility || !perms.InputMonitoring || !screenRecordingGranted(perms) || diag.MonitorRunning {
-			return
+		rows := []onboardingPerm{
+			{kind: "accessibility", label: i18n.T("settings.perm.accessibility"),
+				purpose: i18n.T("onboarding.perm.why_accessibility"), granted: perms.Accessibility},
+			{kind: "input_monitoring", label: i18n.T("settings.perm.input_monitoring"),
+				purpose: i18n.T("onboarding.perm.why_input_monitoring"), granted: perms.InputMonitoring},
+			{kind: "screen_recording", label: i18n.T("settings.perm.screen_recording"),
+				purpose: i18n.T("onboarding.perm.why_screen_recording"), granted: screenGranted, state: perms.Details["screenRecording"]},
 		}
-		if !st.relaunchNeeded {
-			onboardingNote(c, theme, "clock", theme.TextMuted, i18n.T("onboarding.perm.starting"))
-			return
-		}
-		ui.Row(c).FillWidth().Gap(space10).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Grow(1).Shrink(1).Children(func() {
-				onboardingNote(c, theme, "arrow.clockwise", theme.Warning, i18n.T("onboarding.perm.relaunch_hint"))
-			})
-			if ui.PrimaryButton(c, i18n.T("onboarding.perm.relaunch")).Key("onboarding-relaunch").Clicked() && st.hooks.Relaunch != nil {
-				st.hooks.Relaunch()
+		for i, row := range rows {
+			if i > 0 {
+				kitDivider(c, theme)
 			}
-		})
+			row.primary = next == row.kind
+			row.guiding = st.guiding&permBit(row.kind) != 0
+			kitCard(c, theme, cardInset, func() { a.onboardingPermRow(c, theme, row) })
+		}
+
+		// The keyboard monitor starts from Accessibility and Input Monitoring
+		// alone, so what it is doing is told regardless of Screen Recording.
+		keyboardGranted := perms.Accessibility && perms.InputMonitoring
+		// macOS applies Input Monitoring to a process started after it was
+		// granted; the host reports that as relaunchNeeded. One restart also
+		// covers a Screen Recording grant that is waiting for one, so while a
+		// permission is still outstanding the accent stays on its Grant button
+		// and the restart waits for it: restarting first would need a second
+		// restart after granting.
+		keyboardRestart := keyboardGranted && !diag.MonitorRunning && st.relaunchNeeded
+		// Screen Recording is the other grant macOS ties to a new process. If its
+		// guide came and went and it still reads "not granted", the switch may
+		// already be on: say so and offer the restart.
+		screenRestart := st.guided&permScreenRecording != 0 && st.guiding&permScreenRecording == 0 && !screenGranted
+		switch {
+		case keyboardRestart:
+			onboardingRelaunchRow(c, theme, st.hooks.Relaunch, "onboarding-relaunch", i18n.T("onboarding.perm.relaunch_hint"), next == "")
+		case keyboardGranted && !diag.MonitorRunning:
+			onboardingNote(c, theme, "clock", theme.TextMuted, i18n.T("onboarding.perm.starting"))
+		case screenRestart:
+			onboardingRelaunchRow(c, theme, st.hooks.Relaunch, "onboarding-relaunch-screen", i18n.T("onboarding.perm.screen_restart_hint"), false)
+		}
 	})
 }
 
-func (a *AppController) onboardingPermRow(c *ui.Context, theme *ui.Theme, kind, label, purpose string, granted, primary bool, state string) {
-	ui.Row(c).Key("onboarding-perm:" + kind).FillWidth().Gap(space10).AlignItems(ui.Center).Children(func() {
+// onboardingRelaunchRow is a hint with a "Restart Clavis" button beside it.
+// primary gives the button the accent: it is the one thing left to do.
+func onboardingRelaunchRow(c *ui.Context, theme *ui.Theme, relaunch func(), key, hint string, primary bool) {
+	ui.Row(c).FillWidth().Gap(space10).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Grow(1).Shrink(1).Children(func() {
+			onboardingNote(c, theme, "arrow.clockwise", theme.Warning, hint)
+		})
+		btn := ui.Button
+		if primary {
+			btn = ui.PrimaryButton
+		}
+		if btn(c, i18n.T("onboarding.perm.relaunch")).Key(key).Clicked() && relaunch != nil {
+			relaunch()
+		}
+	})
+}
+
+// onboardingPerm is one permission row of step 1.
+type onboardingPerm struct {
+	kind, label, purpose string
+	granted              bool
+	// state is the bridge's detail for it ("denied", "unknown", "not_required",
+	// …); empty when the bridge publishes none.
+	state string
+	// primary marks the next permission to grant: its button takes the accent.
+	primary bool
+	// guiding: its System Settings guide is open right now.
+	guiding bool
+}
+
+func (a *AppController) onboardingPermRow(c *ui.Context, theme *ui.Theme, p onboardingPerm) {
+	ui.Row(c).Key("onboarding-perm:" + p.kind).FillWidth().Gap(space10).AlignItems(ui.Center).Children(func() {
 		icon := "lock.fill"
-		if kind == "input_monitoring" {
+		if p.kind == "input_monitoring" {
 			icon = "keyboard"
-		} else if kind == "screen_recording" {
+		} else if p.kind == "screen_recording" {
 			icon = "rectangle.center.inset.filled"
 		}
 		// A neutral tile: the primary "Grant…" button already marks the
 		// permission to take next.
 		kitIconTile(c, theme, icon, false)
 		ui.Column(c).Grow(1).Shrink(1).Gap(space2).Children(func() {
-			ui.Text(c, label).FontSize(typeBody).FontWeight(600).TextColor(theme.Text).SingleLine()
-			applyProseLineHeight(ui.Text(c, purpose)).FontSize(typeMeta).TextColor(theme.TextMuted)
+			ui.Text(c, p.label).FontSize(typeBody).FontWeight(600).TextColor(theme.Text).SingleLine()
+			applyProseLineHeight(ui.Text(c, p.purpose)).FontSize(typeMeta).TextColor(theme.TextMuted)
 		})
-		state = strings.ToLower(strings.TrimSpace(state))
-		unknown := !granted && (state == "unknown" || state == "unsupported")
-		notRequired := state == "not_required"
+		state := permissionStateOf(p.granted, p.state)
 		color := theme.TextMuted
-		if granted || notRequired {
+		switch state {
+		case permGranted, permNotRequired:
 			color = theme.Success
-		} else if unknown {
+		case permUnknown:
 			color = theme.Warning
 		}
 		ui.Row(c).Gap(space4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			kitStatusDot(c, color, !granted && !notRequired && primary)
-			if granted {
+			needsAction := state == permDenied || state == permUnknown
+			kitStatusDot(c, color, needsAction && (p.primary || p.guiding))
+			switch state {
+			case permGranted:
 				kitStatusPill(c, theme, i18n.T("settings.perm.granted"), chipSuccess)
 				return
-			}
-			if notRequired {
+			case permNotRequired:
 				kitStatusPill(c, theme, i18n.T("settings.perm.not_required"), chipNeutral)
 				return
-			}
-			if unknown {
+			case permUnknown:
+				// The system cannot say whether it is granted. Say so, and keep the
+				// way to grant it: a dead-end pill left the user nothing to do.
 				kitStatusPill(c, theme, i18n.T("settings.perm.unknown"), chipWarning)
-			} else {
-				// Not granted, the button is both the state and the action. A
-				// status pill beside it used to repeat "Grant…" word for word.
-				btn := ui.Button
-				if primary {
-					btn = ui.PrimaryButton
-				}
-				if btn(c, i18n.T("onboarding.perm.grant")).Key("onboarding-grant:" + kind).Clicked() {
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), onboardingGuideTimeout)
-						defer cancel()
-						_, _ = a.GuidePermission(ctx, kind)
-					}()
+			}
+			// Not granted: the button is both the state and the action. A status
+			// pill beside it used to repeat "Grant…" word for word.
+			label := i18n.T("onboarding.perm.grant")
+			if p.guiding {
+				label = i18n.T("onboarding.perm.guiding")
+			}
+			btn := ui.Button
+			if p.primary {
+				btn = ui.PrimaryButton
+			}
+			if btn(c, label).Key("onboarding-grant:" + p.kind).Clicked() {
+				if p.guiding {
+					// Its guide is already open and can wait for minutes: a click
+					// brings System Settings back, as a second click always did,
+					// instead of leaving a dead button or stacking a second guide.
+					_ = a.OpenPermissionSettings(p.kind)
+				} else {
+					a.beginPermissionGuide(p.kind)
 				}
 			}
 		})
@@ -358,8 +506,9 @@ func (a *AppController) onboardingPermRow(c *ui.Context, theme *ui.Theme, kind, 
 // keys fire on a double tap, see bridge.DoubleTapDetector). It shows the key
 // as configured and the first entries of the user's own Leader menu, and
 // turns green when the trigger arrives. Until the keyboard monitor runs it
-// says what it waits for: the permissions, or the monitor itself.
-func (a *AppController) renderOnboardingLeader(c *ui.Context, theme *ui.Theme, cfg config.ClavisConfig, goos string, seen, granted, listening bool) {
+// says what it waits for: the keyboard permissions (Accessibility and Input
+// Monitoring — Screen Recording is not one), or the monitor itself.
+func (a *AppController) renderOnboardingLeader(c *ui.Context, theme *ui.Theme, cfg config.ClavisConfig, goos string, seen, keyboardGranted, listening bool) {
 	trig := cfg.Main.Trigger
 	onboardingStep(c, theme, 2, i18n.T("onboarding.step.leader"), seen, func() {
 		kitInsetWell(c, theme, func() {
@@ -395,7 +544,7 @@ func (a *AppController) renderOnboardingLeader(c *ui.Context, theme *ui.Theme, c
 		switch {
 		case seen:
 			onboardingNote(c, theme, "checkmark", theme.Success, i18n.T("onboarding.leader.seen"))
-		case !granted:
+		case !keyboardGranted:
 			onboardingNote(c, theme, "lock.fill", theme.TextMuted, i18n.T("onboarding.leader.blocked"))
 		case !listening:
 			onboardingNote(c, theme, "clock", theme.TextMuted, i18n.T("onboarding.leader.blocked_monitor"))

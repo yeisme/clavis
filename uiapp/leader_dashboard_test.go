@@ -15,11 +15,8 @@ import (
 func TestLeaderDashboardRendersRealDataAndSupportsNumericTabEscSearch(t *testing.T) {
 	f := newInteractionFixture(t, nil)
 	now := time.Now()
-	// Let startup refresh settle, then seed deterministic real Agent session.
-	waitUntil(t, 3*time.Second, func() bool {
-		r := f.ctrl.agentRecordedOperationResult()
-		return !f.ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh settle")
+	// The fixture returned with the startup refresh settled; seed a
+	// deterministic real Agent session on top of it.
 	f.ctrl.agentMu.Lock()
 	f.ctrl.agentSessions = []agentsession.Session{{
 		ID:             "cx-dash-1",

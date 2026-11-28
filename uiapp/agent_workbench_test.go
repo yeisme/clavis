@@ -14,13 +14,10 @@ import (
 
 func settleAgentTabForTest(t *testing.T, ctrl *AppController, sessions []agentsession.Session, diagnostics []agentsession.Diagnostic, res host.OperationResult) {
 	t.Helper()
-	waitUntil(t, 3*time.Second, func() bool {
-		r := ctrl.agentRecordedOperationResult()
-		return !ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh should settle")
+	waitAgentRefreshSettled(t, ctrl)
 	before := ctrl.agentRecordedOperationResult().ObservedAt
 	ctrl.Dispatch(engine.Event{Type: engine.EventOpenOmnibox, Tab: config.TabAgent})
-	waitUntil(t, 3*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		r := ctrl.agentRecordedOperationResult()
 		return !ctrl.agentRefreshing() && r.ObservedAt.After(before)
 	}, "open agent tab refresh should settle")

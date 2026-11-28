@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,8 +125,7 @@ func (w *ConfigWatcher) StartWatching(ctx context.Context) error {
 			go func() {
 				defer func() {
 					_ = fw.Close()
-					w.markStopped()
-					close(done)
+					w.finish(done)
 				}()
 				w.runMyGoLoop(watchCtx, fw)
 			}()
@@ -138,8 +136,7 @@ func (w *ConfigWatcher) StartWatching(ctx context.Context) error {
 	initialSnap := snapshotTOMLDir(w.store.Directory())
 	go func() {
 		defer func() {
-			w.markStopped()
-			close(done)
+			w.finish(done)
 		}()
 		_ = w.watchDirWithPollSnapshot(watchCtx, initialSnap)
 	}()
@@ -177,10 +174,17 @@ func (w *ConfigWatcher) Done() <-chan struct{} {
 	return w.done
 }
 
-func (w *ConfigWatcher) markStopped() {
+func (w *ConfigWatcher) finish(done chan struct{}) {
 	w.mu.Lock()
-	w.running = false
-	w.cancel = nil
+	// Close done while holding the lifecycle lock, then publish the stopped
+	// state. StartWatching cannot observe running=false until waiters can also
+	// observe that the previous loop has exited, so a restart never overlaps
+	// the old watcher during this transition.
+	if w.done == done {
+		close(done)
+		w.running = false
+		w.cancel = nil
+	}
 	w.mu.Unlock()
 }
 
@@ -188,10 +192,12 @@ func (w *ConfigWatcher) runMyGoLoop(ctx context.Context, fw *mygo.FileWatcher) {
 	for {
 		events, err := fw.Next(ctx)
 		if err != nil {
-			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
-			// Fallback to polling if native watch stops unexpectedly.
+			// A native watch can end with EOF when its directory is removed. Keep
+			// the watcher alive through that transition so a recreated directory
+			// is observed by the polling fallback.
 			_ = w.WatchDirWithPoll(ctx)
 			return
 		}
@@ -202,7 +208,7 @@ func (w *ConfigWatcher) runMyGoLoop(ctx context.Context, fw *mygo.FileWatcher) {
 				break
 			}
 		}
-		if hasTOML {
+		if hasTOML && ctx.Err() == nil {
 			w.triggerReloadIfChanged()
 		}
 	}
@@ -236,7 +242,7 @@ func (w *ConfigWatcher) watchDirWithPollSnapshot(ctx context.Context, prev map[s
 	)
 	defer func() {
 		if debounceTimer != nil {
-			debounceTimer.Stop()
+			stopTimer(debounceTimer)
 		}
 	}()
 
@@ -248,12 +254,7 @@ func (w *ConfigWatcher) watchDirWithPollSnapshot(ctx context.Context, prev map[s
 		if debounceTimer == nil {
 			debounceTimer = time.NewTimer(w.debounce)
 		} else {
-			if !debounceTimer.Stop() {
-				select {
-				case <-debounceTimer.C:
-				default:
-				}
-			}
+			stopTimer(debounceTimer)
 			debounceTimer.Reset(w.debounce)
 		}
 		debounceCh = debounceTimer.C
@@ -271,7 +272,22 @@ func (w *ConfigWatcher) watchDirWithPollSnapshot(ctx context.Context, prev map[s
 			}
 		case <-debounceCh:
 			debounceCh = nil
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			w.triggerReloadIfChanged()
+		}
+	}
+}
+
+func stopTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
 }

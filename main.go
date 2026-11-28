@@ -129,31 +129,22 @@ func hasSmokeCheckFlag(args []string) bool {
 	return false
 }
 
-// runSmokeCheck validates core config initialization and platform bridge capabilities
-// in an isolated temporary directory without mutating ~/.config/clavis.
+// runSmokeCheck validates config initialization, SQLite migration, dictionary
+// loading, and platform permission diagnosis in an isolated temporary directory
+// without mutating ~/.config/clavis.
 func runSmokeCheck(w io.Writer) error {
-	cfg := config.DefaultConfig()
-	if tmpDir, err := os.MkdirTemp("", "clavis-smoke-*"); err == nil {
-		defer os.RemoveAll(tmpDir)
-		store := config.NewConfigStore(tmpDir)
-		if loaded, loadErr := store.LoadOrInitialize(); loadErr == nil {
-			cfg = loaded
-		}
+	drill, err := runReleaseDrill()
+	if err != nil {
+		return err
 	}
 
-	br := bridge.NewHostService(
-		bridge.WithTriggerConfig(cfg.Main.Trigger),
-		bridge.WithKeymapConfig(cfg.Main.Keymap),
-		bridge.WithIMEConfig(cfg.Main.IME, cfg.IMERules),
-	)
-	_ = br.Capabilities()
-
-	_, err := fmt.Fprintf(
+	_, err = fmt.Fprintf(
 		w,
-		"Clavis smoke-check ok (leader=%s, os=%s, arch=%s)\n",
-		cfg.Main.Trigger.LeaderKey,
+		"Clavis smoke-check ok (leader=%s, os=%s, arch=%s, %s)\n",
+		drill.config.Main.Trigger.LeaderKey,
 		runtime.GOOS,
 		runtime.GOARCH,
+		formatReleaseDrill(drill),
 	)
 	return err
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,10 +30,27 @@ func TestSettingsDiagSelfOpsActionsAndSecretFreeBundle(t *testing.T) {
 		ctrl.logDir = logDir
 		ctrl.mu.Unlock()
 
-		var openedDirs []string
-		var revealed []string
-		ctrl.OpenPath = func(p string) error { openedDirs = append(openedDirs, p); return nil }
-		ctrl.RevealPath = func(p string) error { revealed = append(revealed, p); return nil }
+		// The export and backup actions run on their own goroutines and call
+		// RevealPath from there, so the recorders are guarded.
+		var pathsMu sync.Mutex
+		var openedDirs, revealed []string
+		recorded := func(list *[]string) []string {
+			pathsMu.Lock()
+			defer pathsMu.Unlock()
+			return append([]string(nil), *list...)
+		}
+		ctrl.OpenPath = func(p string) error {
+			pathsMu.Lock()
+			defer pathsMu.Unlock()
+			openedDirs = append(openedDirs, p)
+			return nil
+		}
+		ctrl.RevealPath = func(p string) error {
+			pathsMu.Lock()
+			defer pathsMu.Unlock()
+			revealed = append(revealed, p)
+			return nil
+		}
 
 		secret := "sk-ui-diag-secret-778899"
 		if err := ctrl.SaveAPIKey(secret); err != nil {
@@ -61,8 +79,8 @@ func TestSettingsDiagSelfOpsActionsAndSecretFreeBundle(t *testing.T) {
 		if err := tt.Click(i18n.T("settings.diag.open_logs")); err != nil {
 			t.Fatalf("click open logs: %v", err)
 		}
-		if len(openedDirs) != 1 || openedDirs[0] != logDir {
-			t.Fatalf("openedDirs = %v, want [%s]", openedDirs, logDir)
+		if got := recorded(&openedDirs); len(got) != 1 || got[0] != logDir {
+			t.Fatalf("openedDirs = %v, want [%s]", got, logDir)
 		}
 
 		// Click Export Diagnostic Bundle (async goroutine) and verify ZIP has zero secrets.
@@ -104,8 +122,9 @@ func TestSettingsDiagSelfOpsActionsAndSecretFreeBundle(t *testing.T) {
 		}, "backup manifest written")
 
 		tt.Frame()
-		if len(revealed) < 2 {
-			t.Fatalf("expected RevealLocalPath called for bundle & backup, got %v", revealed)
-		}
+		// RevealLocalPath runs after the manifest is written, so the manifest
+		// alone does not say it has been called: wait for both reveals.
+		waitUntil(t, 5*time.Second, func() bool { return len(recorded(&revealed)) >= 2 },
+			"RevealLocalPath called for both the bundle and the backup")
 	}
 }

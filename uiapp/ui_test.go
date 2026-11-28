@@ -412,6 +412,9 @@ func newTestController(t *testing.T, doer ai.HTTPDoer) (*AppController, *mockBri
 		ClipboardWriter: func(string) {},
 	})
 	t.Cleanup(ctrl.Close)
+	// Start from a controller whose startup Agent refresh has published, so it
+	// cannot land on top of Agent state the test seeds next.
+	waitAgentRefreshSettled(t, ctrl)
 	return ctrl, br, clipStore, secStore
 }
 

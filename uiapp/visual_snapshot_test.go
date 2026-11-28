@@ -280,16 +280,13 @@ func renderSnapshotMatrix(t *testing.T, dir, suffix string, dark bool, preset, m
 		m.Appearance.ObliqueRows = true
 		m.Appearance.Language = string(lang)
 	})
-	// Let NewAppController's startup refresh and TabAgent open refresh settle
-	// before seeding deterministic workbench sessions so background discovery
-	// cannot race the rendered snapshots.
-	waitUntil(t, 3*time.Second, func() bool {
-		r := aw.ctrl.agentRecordedOperationResult()
-		return !aw.ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh settle")
+	// newInteractionFixture returned with the startup refresh settled. Opening
+	// the Agent tab starts one more; let it publish before seeding the
+	// deterministic workbench sessions so discovery cannot overwrite them
+	// mid-render.
 	beforeAgentOpen := aw.ctrl.agentRecordedOperationResult().ObservedAt
 	aw.ctrl.Dispatch(engine.Event{Type: engine.EventOpenOmnibox, Tab: config.TabAgent, Context: ctx})
-	waitUntil(t, 3*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		r := aw.ctrl.agentRecordedOperationResult()
 		return !aw.ctrl.agentRefreshing() && r.ObservedAt.After(beforeAgentOpen)
 	}, "open agent tab refresh settle")

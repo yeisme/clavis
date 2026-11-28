@@ -14,7 +14,6 @@ import (
 	"github.com/yeisme/clavis/pkg/core/agentsession"
 	"github.com/yeisme/clavis/pkg/core/config"
 	"github.com/yeisme/clavis/pkg/core/engine"
-	"github.com/yeisme/clavis/pkg/core/host"
 	"github.com/yeisme/clavis/pkg/core/i18n"
 )
 
@@ -649,17 +648,12 @@ type statsHub struct {
 }
 
 // newStatsHub renders the hub at the real Omnibox-sized Capsule (680x536, or
-// 720x536 in Chinese). It waits for the startup Agent discovery to settle first
-// so a background refresh cannot overwrite the seeded sessions mid-test.
+// 720x536 in Chinese). The fixture it builds on has settled its startup Agent
+// discovery, so a background refresh cannot overwrite the seeded sessions
+// mid-test.
 func newStatsHub(t *testing.T, dark bool, seed func(*AppController), mutate ...func(*config.MainConfig)) *statsHub {
 	t.Helper()
 	f := newInteractionFixture(t, mockHTTPDoer{fn: func(*http.Request) (*http.Response, error) { return sseResponse("ok"), nil }})
-	// Generous on purpose: waitUntil returns the moment discovery settles, and the
-	// race detector slows the startup scan by an order of magnitude.
-	waitUntil(t, agentSettleTimeout, func() bool {
-		r := f.ctrl.agentRecordedOperationResult()
-		return !f.ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh settle")
 	for _, fn := range mutate {
 		if err := f.ctrl.UpdateMainConfig(fn); err != nil {
 			t.Fatal(err)

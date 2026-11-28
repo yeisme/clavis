@@ -18,10 +18,8 @@ import (
 func TestLeaderRailBlocksNeverOverlap(t *testing.T) {
 	f := newInteractionFixture(t, nil)
 	now := time.Now()
-	waitUntil(t, 3*time.Second, func() bool {
-		r := f.ctrl.agentRecordedOperationResult()
-		return !f.ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh settle")
+	// The fixture returned with the startup refresh settled; seed the rail's
+	// recent activity on top of it.
 	f.ctrl.agentMu.Lock()
 	f.ctrl.agentSessions = []agentsession.Session{{
 		ID: "rail-1", Provider: "dsh", Title: "Five-state AI center review",

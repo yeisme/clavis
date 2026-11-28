@@ -295,6 +295,11 @@ type AppController struct {
 	agentWorkspaces     []agentsession.HerdrWorkspace
 	agentDiagnostics    []agentsession.Diagnostic
 	agentRefreshStarted bool
+	// agentStartupDone is closed once the Agent refresh NewAppController starts
+	// has returned, tail work included (QuickJump sync, repaint). It never
+	// changes after construction; tests wait on it so that fields they assign
+	// right after construction cannot race that goroutine.
+	agentStartupDone chan struct{}
 
 	vaultMu       sync.Mutex
 	vault         *secrets.Vault
@@ -494,7 +499,7 @@ func NewAppController(opts Options) *AppController {
 	}
 	herdrExec := opts.HerdrExecutor
 	if herdrExec == nil {
-		herdrExec = agentsession.NewCommandExecutor()
+		herdrExec = defaultHerdrExecutor()
 	}
 	capturer := opts.Capturer
 	if capturer == nil {
@@ -612,7 +617,11 @@ func NewAppController(opts Options) *AppController {
 	c.AIClient.UsageRecorder = c.aiUsageRecorder
 
 	c.refreshAPIKeySource()
-	c.startBackground(c.refreshAgentSessions)
+	c.agentStartupDone = make(chan struct{})
+	c.startBackground(func() {
+		defer close(c.agentStartupDone)
+		c.refreshAgentSessions()
+	})
 	c.startBackground(c.runClipboardWorker)
 	return c
 }

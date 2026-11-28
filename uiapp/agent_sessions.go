@@ -92,12 +92,18 @@ type agentSessionsSubState struct {
 	inFlight    map[string]bool
 }
 
+// defaultHerdrExecutor builds the executor a controller uses when Options does
+// not provide one: the real herdr CLI. It is a variable only so the uiapp test
+// binary can keep unit tests away from the developer's live herdr daemon (see
+// TestMain); nothing else reassigns it.
+var defaultHerdrExecutor = agentsession.NewCommandExecutor
+
 func (c *AppController) currentHerdrExecutor() agentsession.CommandExecutor {
 	c.agentMu.RLock()
 	exec := c.herdrExecutor
 	c.agentMu.RUnlock()
 	if exec == nil {
-		return agentsession.NewCommandExecutor()
+		return defaultHerdrExecutor()
 	}
 	return exec
 }

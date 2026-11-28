@@ -356,6 +356,15 @@ func TestCopySensitiveUserOnlyOwnershipCheckBeforeClear(t *testing.T) {
 		return nil
 	})
 
+	// clearSensitiveClipboardForGen disarms the state first and only then checks
+	// ownership and clears, so Active==false does not say what it decided. The
+	// decision is final once it records its status; wait for that, or the
+	// assertions below can run before the decision (and a "skipped" check would
+	// pass vacuously).
+	autoClearStatus := func() string { s, _ := ctrl.clipboardActionStatus(); return s }
+	skippedStatus := pickLang(i18n.IsChinese(), "剪贴板已被其他内容替换，已跳过自动清除", "Clipboard changed; skipped auto-clear")
+	clearedStatus := pickLang(i18n.IsChinese(), "已自动清除敏感剪贴板内容", "Auto-cleared sensitive clipboard content")
+
 	// 1) User replaces clipboard before TTL expires -> auto-clear must skip and preserve user text.
 	_, err := ctrl.ExecuteClipboardAction(ClipboardCopyRequest{
 		Origin:      ClipboardCopyOriginUser,
@@ -373,9 +382,12 @@ func TestCopySensitiveUserOnlyOwnershipCheckBeforeClear(t *testing.T) {
 	mu.Unlock()
 	br.bump()
 
-	waitUntil(t, time.Second, func() bool {
-		return !ctrl.SensitiveClipboardState().Active
-	}, "sensitive TTL disarms after expiry")
+	waitUntil(t, 5*time.Second, func() bool {
+		return autoClearStatus() == skippedStatus
+	}, "auto-clear skipped because the clipboard changed")
+	if ctrl.SensitiveClipboardState().Active {
+		t.Fatal("sensitive TTL still armed after expiry")
+	}
 	mu.Lock()
 	got := clipVal
 	mu.Unlock()
@@ -398,9 +410,12 @@ func TestCopySensitiveUserOnlyOwnershipCheckBeforeClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecuteClipboardAction sensitive 2: %v", err)
 	}
-	waitUntil(t, time.Second, func() bool {
-		return !ctrl.SensitiveClipboardState().Active
+	waitUntil(t, 5*time.Second, func() bool {
+		return autoClearStatus() == clearedStatus
 	}, "sensitive TTL expires and clears")
+	if ctrl.SensitiveClipboardState().Active {
+		t.Fatal("sensitive TTL still armed after expiry")
+	}
 	if clearCalls.Load() != 1 {
 		t.Fatalf("expected 1 clear when clipboard still owned, got %d", clearCalls.Load())
 	}

@@ -147,7 +147,7 @@ func TestAgentTabWithLiveHerdrOutputMarkdownAndHeaderPill(t *testing.T) {
 	})
 	t.Cleanup(ctrl.Close)
 
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		sessions, _ := ctrl.cachedAgentData()
 		for _, s := range sessions {
 			if s.PaneID == "w4:pB" {
@@ -169,11 +169,11 @@ func TestAgentTabWithLiveHerdrOutputMarkdownAndHeaderPill(t *testing.T) {
 	// Switch to Agent tab and let its initial refresh settle before triggering output load.
 	beforeSwitch := ctrl.agentRecordedOperationResult().ObservedAt
 	ctrl.Dispatch(engine.Event{Type: engine.EventSwitchTab, Tab: config.TabAgent})
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		return !ctrl.agentRefreshing() && ctrl.agentRecordedOperationResult().ObservedAt.After(beforeSwitch)
 	}, "agent tab refresh should settle")
 	tt.Frame()
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		snap := ctrl.cachedAgentOutput("w4:pB")
 		return !snap.Loading && snap.Content != ""
 	}, "live herdr output should load")

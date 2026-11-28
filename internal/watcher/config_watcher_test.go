@@ -195,3 +195,38 @@ func TestConfigWatcher_SkipsSelfSavesAndReloadsExternalEdits(t *testing.T) {
 		t.Fatal("timed out waiting for external edit reload")
 	}
 }
+
+func TestConfigWatcherConcurrentStartStopStress(t *testing.T) {
+	dir := t.TempDir()
+	store := config.NewConfigStore(dir)
+	if _, err := store.LoadOrInitialize(); err != nil {
+		t.Fatal(err)
+	}
+	w := NewConfigWatcher(store, WithPollInterval(2*time.Millisecond), WithDebounce(2*time.Millisecond))
+	ctx := context.Background()
+
+	for iteration := 0; iteration < 30; iteration++ {
+		var wg sync.WaitGroup
+		for worker := 0; worker < 8; worker++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				if worker%2 == 0 {
+					_ = w.StartWatching(ctx)
+					return
+				}
+				w.Stop()
+			}(worker)
+		}
+		wg.Wait()
+		w.Stop()
+	}
+
+	if done := w.Done(); done != nil {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("watcher did not settle after concurrent lifecycle stress")
+		}
+	}
+}

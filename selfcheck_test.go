@@ -7,9 +7,52 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yeisme/clavis/internal/storage"
 	"github.com/yeisme/clavis/pkg/core/config"
 	"github.com/yeisme/clavis/pkg/core/inputengine"
 )
+
+func TestRunReleaseDrillExercisesIsolatedReleasePaths(t *testing.T) {
+	result, err := runReleaseDrill()
+	if err != nil {
+		t.Fatalf("runReleaseDrill: %v", err)
+	}
+	if result.configFiles == 0 {
+		t.Fatal("isolated config initialization produced no files")
+	}
+	if result.schema != storage.AppSchemaVersion {
+		t.Fatalf("isolated schema=%d, want %d", result.schema, storage.AppSchemaVersion)
+	}
+	if result.migration != storage.AppSchemaVersion {
+		t.Fatalf("isolated migration steps=%d, want %d", result.migration, storage.AppSchemaVersion)
+	}
+	if !result.dictionaryOK {
+		t.Fatal("isolated dictionary drill did not succeed")
+	}
+	if result.permissions == "" {
+		t.Fatal("isolated permission diagnosis was empty")
+	}
+}
+
+func TestRunSelfCheckReportsReleaseDrill(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("CLAVIS_LOG_DIR", t.TempDir())
+
+	var out bytes.Buffer
+	if err := runSelfCheck(&out); err != nil {
+		t.Fatalf("runSelfCheck: %v", err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "release drill: config-files=") || !strings.Contains(text, "schema=5") || !strings.Contains(text, "dictionary=ok") {
+		t.Fatalf("self-check omitted release drill diagnostics:\n%s", text)
+	}
+	cfgDir := filepath.Join(fakeHome, ".config", "clavis")
+	if _, err := os.Stat(cfgDir); !os.IsNotExist(err) {
+		t.Fatalf("self-check release drill touched user config dir: %v", err)
+	}
+}
 
 func TestRunSelfCheckReadOnlyOnMissingAndEmptyConfigDir(t *testing.T) {
 	t.Run("missing config dir stays absent", func(t *testing.T) {

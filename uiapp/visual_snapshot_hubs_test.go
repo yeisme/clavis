@@ -24,11 +24,6 @@ import (
 // day of every seeded window, so the today column / latest point are stable.
 var hubSnapshotNow = time.Date(2026, 11, 20, 15, 4, 0, 0, time.Local)
 
-// agentSettleTimeout bounds the wait for the startup Agent discovery. The wait
-// ends the moment discovery settles; the bound only matters under the race
-// detector, where that scan is an order of magnitude slower.
-const agentSettleTimeout = 45 * time.Second
-
 // hubFixtureAIDays is a realistic 7-day AI usage window, oldest first, ending
 // on hubSnapshotNow. One quiet day (zero calls) keeps the zero-height column
 // honest; the numbers are deliberately uneven.
@@ -248,13 +243,6 @@ func renderHubSnapshots(t *testing.T, dir, suffix string, lang i18n.Language, da
 		t.Fatal(err)
 	}
 	appearance := f.ctrl.Config().Main.Appearance
-
-	// Let the startup Agent discovery settle before seeding, so a background
-	// refresh cannot overwrite the deterministic sessions mid-render.
-	waitUntil(t, agentSettleTimeout, func() bool {
-		r := f.ctrl.agentRecordedOperationResult()
-		return !f.ctrl.agentRefreshing() && r.State != "" && r.State != host.StateRefreshing
-	}, "startup agent refresh settle")
 
 	mediaPath := filepath.Join(t.TempDir(), "preview.png")
 	if err := os.WriteFile(mediaPath, testPNG16(t), 0o600); err != nil {

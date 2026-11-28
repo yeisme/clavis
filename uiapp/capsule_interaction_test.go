@@ -64,6 +64,7 @@ func newInteractionFixture(t *testing.T, doer ai.HTTPDoer) *interactionFixture {
 		Bridge:         br,
 		AppProvider:    mockApps,
 		HTTPDoer:       doer,
+		HerdrExecutor:  disabledHerdrExecutor{},
 		ClipboardWriter: func(text string) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -76,6 +77,9 @@ func newInteractionFixture(t *testing.T, doer ai.HTTPDoer) *interactionFixture {
 		},
 	})
 	t.Cleanup(f.ctrl.Close)
+	// Start from a controller whose startup Agent refresh has published, so it
+	// cannot land on top of Agent state the test seeds next.
+	waitAgentRefreshSettled(t, f.ctrl)
 	return f
 }
 

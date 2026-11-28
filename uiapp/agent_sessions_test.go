@@ -70,8 +70,14 @@ func TestAgentTabRendersCachedSessionAndDiagnostic(t *testing.T) {
 
 func TestAgentTabShowsLoadingStateDuringRefresh(t *testing.T) {
 	ctrl, _, _, _ := newTestController(t, nil)
+	// The controller's startup refresh has already published. Put it back into
+	// the state under test — a refresh in flight with nothing cached — rather
+	// than relying on catching the startup refresh half way.
 	ctrl.agentMu.Lock()
 	ctrl.agentRefreshStarted = true
+	ctrl.agentSessions = nil
+	ctrl.agentDiagnostics = nil
+	setAgentOperationResult(ctrl, host.OperationResult{State: host.StateRefreshing, ObservedAt: time.Now()})
 	ctrl.agentMu.Unlock()
 	ctrl.Dispatch(engine.Event{Type: engine.EventOpenOmnibox, Tab: config.TabAgent})
 	w, h := PreferredCapsuleSize(engine.PhaseOmnibox, ctrl.Config().Main.Appearance)
@@ -299,17 +305,13 @@ func TestAgentDiagnosticTextIsRedactedBeforeUI(t *testing.T) {
 
 func TestAgentSwitchTabTriggersRefreshAndRendersPreview(t *testing.T) {
 	ctrl, _, _, _ := newTestController(t, nil)
-	// Let NewAppController's startup refresh settle first so we prove
-	// EventSwitchTab itself triggers a fresh refresh.
-	waitUntil(t, 3*time.Second, func() bool {
-		res := ctrl.agentRecordedOperationResult()
-		return !ctrl.agentRefreshing() && res.State != "" && res.State != host.StateRefreshing
-	}, "startup agent refresh should settle")
+	// The startup refresh has settled (newTestController waits), so a newer
+	// result proves EventSwitchTab itself triggers a fresh refresh.
 	initialObserved := ctrl.agentRecordedOperationResult().ObservedAt
 
 	ctrl.Dispatch(engine.Event{Type: engine.EventOpenOmnibox, Tab: config.TabActions})
 	ctrl.Dispatch(engine.Event{Type: engine.EventSwitchTab, Tab: config.TabAgent})
-	waitUntil(t, 3*time.Second, func() bool {
+	waitUntil(t, agentSettleTimeout, func() bool {
 		res := ctrl.agentRecordedOperationResult()
 		return !ctrl.agentRefreshing() && res.ObservedAt.After(initialObserved)
 	}, "switching to Agent tab should trigger and finish a fresh session refresh")
@@ -389,23 +391,34 @@ func TestRefreshAgentSessionsUsesCodexSQLiteReader(t *testing.T) {
 	restoreDB := setAgentCodexDBPathForTest(path)
 	defer restoreDB()
 
+	// newTestController returns with the startup refresh settled; that refresh
+	// already read the database through the path above.
 	ctrl, _, _, _ := newTestController(t, nil)
-	waitUntil(t, 3*time.Second, func() bool {
-		res := ctrl.agentRecordedOperationResult()
-		return !ctrl.agentRefreshing() && res.State != "" && res.State != host.StateRefreshing
-	}, "initial agent refresh settled")
 
-	ctrl.refreshAgentSessions()
-	sessions, _ := ctrl.cachedAgentData()
-	var found *agentsession.Session
-	for i := range sessions {
-		if sessions[i].Provider == "codex" && sessions[i].ID == "cx-sql-1" {
-			found = &sessions[i]
-			break
+	// A discovery gives the Codex reader one 500ms provider deadline to open the
+	// database and run its queries. A loaded -race run can miss it; Discover then
+	// reports a codex "timeout" diagnostic and no sessions, by design. Retry
+	// until the session is read: a wiring regression never reads it, and fails
+	// below with the diagnostics instead of an unexplained empty list.
+	var (
+		found    *agentsession.Session
+		sessions []agentsession.Session
+		diags    []agentsession.Diagnostic
+		attempts int
+	)
+	for deadline := time.Now().Add(agentSettleTimeout); found == nil && time.Now().Before(deadline); {
+		attempts++
+		ctrl.refreshAgentSessions()
+		sessions, diags = ctrl.cachedAgentData()
+		for i := range sessions {
+			if sessions[i].Provider == "codex" && sessions[i].ID == "cx-sql-1" {
+				found = &sessions[i]
+				break
+			}
 		}
 	}
 	if found == nil {
-		t.Fatalf("codex session cx-sql-1 not loaded via CodexSQLiteReader: %+v", sessions)
+		t.Fatalf("codex session cx-sql-1 not loaded via CodexSQLiteReader after %d attempts: sessions=%+v diagnostics=%+v", attempts, sessions, diags)
 	}
 	if found.Title != "SQLite Wired" || found.LastMessage != "all green" {
 		t.Fatalf("unexpected codex session fields: %+v", *found)
