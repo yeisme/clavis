@@ -19,11 +19,11 @@ import (
 )
 
 type mockHerdrManageCLI struct {
-	mu      sync.Mutex
-	calls   []string
-	agents  string
-	workspc string
-	sendErr error
+	mu        sync.Mutex
+	calls     []string
+	agents    string
+	workspc   string
+	promptErr error
 }
 
 func (m *mockHerdrManageCLI) LookPath(string) (string, error) { return "/fake/herdr", nil }
@@ -38,8 +38,23 @@ func (m *mockHerdrManageCLI) Output(_ context.Context, _ string, args ...string)
 	if len(args) >= 2 && args[0] == "workspace" && args[1] == "list" {
 		return []byte(m.workspc), nil
 	}
-	if len(args) >= 2 && args[0] == "agent" && args[1] == "send" && m.sendErr != nil {
-		return nil, m.sendErr
+	if len(args) == 1 && args[0] == "status" {
+		return []byte("status: running\nversion: 0.9.5\nendpoint_compatible: yes\n"), nil
+	}
+	if len(args) == 2 && args[0] == "agent" && args[1] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "prompt" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent prompt --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "wait" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent wait --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "start" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent start --help")), nil
+	}
+	if len(args) >= 2 && args[0] == "agent" && args[1] == "prompt" && m.promptErr != nil {
+		return nil, m.promptErr
 	}
 	return []byte("{}"), nil
 }
@@ -120,15 +135,15 @@ func TestAgentManageGatedControlsAndManagement2x3Hub(t *testing.T) {
 	}
 
 	// Ambiguous failure sets honest warning and never retries.
-	mockCLI.sendErr = errors.New("eof")
+	mockCLI.promptErr = errors.New("eof")
 	res, err := ctrl.SendHerdrPrompt("w4:p1", "again", true)
 	if err == nil || res.Retryable {
 		t.Fatalf("expected non-retryable unknown failure, got res=%+v err=%v", res, err)
 	}
 
-	// Allowlisted StartAgent executes cleanly.
-	if _, err := ctrl.StartHerdrAgent("w4", "codex", "helper"); err != nil {
-		t.Fatalf("StartHerdrAgent failed: %v", err)
+	// StartAgent is disabled until the 1.1 existing-pane flow.
+	if res, err := ctrl.StartHerdrAgent("w4", "codex", "helper"); err == nil || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("StartHerdrAgent contract = %+v err=%v", res, err)
 	}
 
 	// Render TabAgent Workbench & Management Hub 2x3 grid + Leader Quick Tools.
@@ -257,7 +272,7 @@ func TestAgentManageWorkspaceFilterFocusRenameAndWatch(t *testing.T) {
 	ctrl.WatchHerdrAgentCompletion("w4:p1", "coder") // dedup while active or sequential
 	waitUntil(t, 2*time.Second, func() bool {
 		mockCLI.mu.Lock()
-		hasWait := slices.Contains(mockCLI.calls, "agent wait w4:p1 --state idle --timeout 45")
+		hasWait := slices.Contains(mockCLI.calls, "agent wait w4:p1 --until idle --timeout 45000")
 		mockCLI.mu.Unlock()
 		st.mu.Lock()
 		watching := st.watching["w4:p1"]
@@ -367,6 +382,21 @@ type blockingHerdrWaitCLI struct {
 
 func (b *blockingHerdrWaitCLI) LookPath(string) (string, error) { return "/fake/herdr", nil }
 func (b *blockingHerdrWaitCLI) Output(ctx context.Context, _ string, args ...string) ([]byte, error) {
+	if len(args) == 1 && args[0] == "status" {
+		return []byte("status: running\nversion: 0.9.5\nendpoint_compatible: yes\n"), nil
+	}
+	if len(args) == 2 && args[0] == "agent" && args[1] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "prompt" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent prompt --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "wait" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent wait --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "start" && args[2] == "--help" {
+		return []byte(herdrUsageForUITest("herdr agent start --help")), nil
+	}
 	if len(args) >= 3 && args[0] == "agent" && args[1] == "wait" {
 		select {
 		case b.started <- args[2]:

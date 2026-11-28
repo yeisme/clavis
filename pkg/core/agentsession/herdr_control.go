@@ -2,22 +2,17 @@ package agentsession
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yeisme/clavis/pkg/core/host"
 )
-
-var allowedHerdrAgentCLIs = map[string]bool{
-	"claude":   true,
-	"codex":    true,
-	"pi":       true,
-	"agy":      true,
-	"gemini":   true,
-	"opencode": true,
-}
 
 // sendSecretPattern supplements sanitize.go's secretRE with PEM private-key
 // blocks, additional provider token prefixes, and quoted credential assignments
@@ -40,7 +35,7 @@ func containsCLIControl(v string) bool {
 	return strings.ContainsAny(v, "\x00\r\n")
 }
 
-// SendPromptRequest carries gated parameters for `herdr agent send`.
+// SendPromptRequest carries gated parameters for `herdr agent prompt`.
 type SendPromptRequest struct {
 	Target    string
 	Message   string
@@ -50,7 +45,35 @@ type SendPromptRequest struct {
 // HerdrController provides controlled write & focus operations against the local
 // `herdr` daemon CLI with strict confirmation, allowlist, and StateUnknown safety.
 type HerdrController struct {
-	executor CommandExecutor
+	executor  CommandExecutor
+	probeMu   sync.Mutex
+	probeAt   time.Time
+	probeCaps HerdrCaps
+	probeErr  error
+}
+
+// HerdrCaps describes the 0.9.x control-plane grammar exposed by the local CLI.
+type HerdrCaps struct {
+	Prompt    bool
+	WaitUntil bool
+	StartPane bool
+}
+
+const herdrProbeTTL = 30 * time.Second
+
+type herdrIncompatibleError struct {
+	detail string
+}
+
+func (e *herdrIncompatibleError) Error() string {
+	if e == nil || strings.TrimSpace(e.detail) == "" {
+		return "herdr_incompatible"
+	}
+	return "herdr_incompatible: " + e.detail
+}
+
+func newHerdrIncompatibleError(detail string) error {
+	return &herdrIncompatibleError{detail: SanitizeDiagnosticText(detail)}
 }
 
 // NewHerdrController creates a HerdrController backed by executor (defaults to OS PATH).
@@ -70,6 +93,173 @@ func (c *HerdrController) resolveBinary() (string, bool) {
 		return "", false
 	}
 	return p, true
+}
+
+// Probe validates the installed Herdr status and agent command grammar. The
+// result is cached briefly because control methods can be called repeatedly by
+// the Agent surface, while the probe itself never runs from a render frame.
+func (c *HerdrController) Probe(ctx context.Context) (HerdrCaps, error) {
+	if c == nil {
+		return HerdrCaps{}, newHerdrIncompatibleError("nil controller")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	if !c.probeAt.IsZero() && time.Since(c.probeAt) < herdrProbeTTL {
+		return c.probeCaps, c.probeErr
+	}
+	path, ok := c.resolveBinary()
+	if !ok {
+		return c.cacheProbe(HerdrCaps{}, fmt.Errorf("herdr binary not found"))
+	}
+
+	status, err := c.probeOutput(ctx, path, "status")
+	if err != nil {
+		return c.cacheProbe(HerdrCaps{}, err)
+	}
+	if !herdrStatusCompatible(status) {
+		return c.cacheProbe(HerdrCaps{}, newHerdrIncompatibleError("herdr status is incompatible"))
+	}
+	agentHelp, err := c.probeOutput(ctx, path, "agent", "--help")
+	if err != nil {
+		return c.cacheProbe(HerdrCaps{}, err)
+	}
+	promptHelp, err := c.probeOutput(ctx, path, "agent", "prompt", "--help")
+	if err != nil {
+		return c.cacheProbe(HerdrCaps{}, err)
+	}
+	waitHelp, err := c.probeOutput(ctx, path, "agent", "wait", "--help")
+	if err != nil {
+		return c.cacheProbe(HerdrCaps{}, err)
+	}
+	startHelp, err := c.probeOutput(ctx, path, "agent", "start", "--help")
+	if err != nil {
+		return c.cacheProbe(HerdrCaps{}, err)
+	}
+
+	caps := HerdrCaps{
+		Prompt:    strings.Contains(string(agentHelp), "prompt") && strings.Contains(string(promptHelp), "Usage: herdr agent prompt"),
+		WaitUntil: strings.Contains(string(agentHelp), "wait") && strings.Contains(string(waitHelp), "--until") && strings.Contains(string(waitHelp), "--timeout <MS>"),
+		StartPane: strings.Contains(string(agentHelp), "start") && strings.Contains(string(startHelp), "--pane") && strings.Contains(string(startHelp), "--kind"),
+	}
+	if !caps.Prompt || !caps.WaitUntil || !caps.StartPane {
+		return c.cacheProbe(caps, newHerdrIncompatibleError("required agent control capability is missing"))
+	}
+	return c.cacheProbe(caps, nil)
+}
+
+func (c *HerdrController) cacheProbe(caps HerdrCaps, err error) (HerdrCaps, error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return caps, err
+	}
+	c.probeCaps = caps
+	c.probeErr = err
+	c.probeAt = time.Now()
+	return caps, err
+}
+
+func (c *HerdrController) probeOutput(ctx context.Context, path string, args ...string) ([]byte, error) {
+	callCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	out, err := c.executor.Output(callCtx, path, args...)
+	if err != nil {
+		if callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
+		return nil, sanitizeHerdrError(err)
+	}
+	return out, nil
+}
+
+func herdrStatusCompatible(data []byte) bool {
+	status := strings.ToLower(string(data))
+	return strings.Contains(status, "version:") &&
+		strings.Contains(status, "status: running") &&
+		!strings.Contains(status, "endpoint_compatible: no") &&
+		!strings.Contains(status, "private_protocol_compatible: no")
+}
+
+func herdrExitCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), true
+	}
+	type exitCoder interface{ ExitCode() int }
+	var coded exitCoder
+	if errors.As(err, &coded) {
+		return coded.ExitCode(), true
+	}
+	return 0, false
+}
+
+func herdrErrorOutput(err error) []byte {
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		return exitErr.Stderr
+	}
+	type stderrProvider interface{ Stderr() []byte }
+	var provider stderrProvider
+	if errors.As(err, &provider) {
+		return provider.Stderr()
+	}
+	return []byte(err.Error())
+}
+
+func herdrServerErrorCode(err error) string {
+	data := herdrErrorOutput(err)
+	if len(data) == 0 {
+		return ""
+	}
+	var envelope struct {
+		Code  string `json:"code"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &envelope) == nil {
+		if code := strings.TrimSpace(envelope.Error.Code); code != "" {
+			return code
+		}
+		if code := strings.TrimSpace(envelope.Code); code != "" {
+			return code
+		}
+	}
+	match := regexp.MustCompile(`(?i)"code"\s*:\s*"([a-z0-9_-]+)"`).FindSubmatch(data)
+	if len(match) == 2 {
+		return string(match[1])
+	}
+	return ""
+}
+
+func classifyHerdrCommandError(err error) (code string, unknown bool) {
+	if exitCode, ok := herdrExitCode(err); ok && exitCode == 2 {
+		return "herdr_cli_contract", false
+	}
+	if serverCode := herdrServerErrorCode(err); serverCode != "" {
+		switch serverCode {
+		case "timeout", "agent_prompt_stalled":
+			return serverCode, true
+		default:
+			return serverCode, false
+		}
+	}
+	if exitCode, ok := herdrExitCode(err); ok && exitCode != 2 {
+		return "herdr_server_error", false
+	}
+	return "herdr_cli_contract", false
+}
+
+func herdrContractMessage() string {
+	return "Herdr CLI contract is incompatible; upgrade Herdr"
 }
 
 // FocusPane switches focus directly to paneID via `herdr agent focus <paneID>`.
@@ -200,7 +390,7 @@ func (c *HerdrController) RenameAgent(ctx context.Context, target, newName strin
 	return res, nil
 }
 
-// SendPrompt dispatches `herdr agent send <target> --message <msg>` strictly after:
+// SendPrompt dispatches `herdr agent prompt <target> <text>` strictly after:
 //  1. Explicit user confirmation (req.Confirmed == true),
 //  2. Secret-prefix inspection blocking accidental credential leaks into terminals,
 //  3. Live target existence re-check against `herdr agent list`,
@@ -229,6 +419,10 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "secret_blocked", "检测到疑似密钥或令牌前缀，已阻止向终端明文发送", false
 		return res, fmt.Errorf("agentsession: blocked secret-like token in prompt")
 	}
+	if strings.HasPrefix(msg, "-") {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "prompt_leading_dash", "Herdr 0.9.5 不接受以 - 开头的 prompt 文本", false
+		return res, fmt.Errorf("agentsession: herdr prompt text cannot start with dash")
+	}
 	path, ok := c.resolveBinary()
 	if !ok {
 		res.State, res.Code, res.Message = host.StateFailed, "herdr_unavailable", "未检测到 herdr"
@@ -236,6 +430,19 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	caps, probeErr := c.Probe(ctx)
+	if probeErr != nil {
+		if errors.Is(probeErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "prompt_timeout", "Herdr capability probe timed out", false
+		} else {
+			res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "herdr_incompatible", herdrContractMessage(), false
+		}
+		return res, probeErr
+	}
+	if !caps.Prompt {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "herdr_incompatible", herdrContractMessage(), false
+		return res, newHerdrIncompatibleError("prompt capability missing")
 	}
 
 	// Re-validate live target before executing write action.
@@ -258,74 +465,37 @@ func (c *HerdrController) SendPrompt(ctx context.Context, req SendPromptRequest)
 
 	callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	if _, err := c.executor.Output(callCtx, path, "agent", "send", target, "--message", msg); err != nil {
-		res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "send_outcome_unknown", "指令已投递或超时（状态未知，禁止自动重试）", false
+	if _, err := c.executor.Output(callCtx, path, "agent", "prompt", target, msg); err != nil {
+		if callCtx.Err() != nil {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "prompt_timeout", "指令投递超时，状态未知", false
+			return res, sanitizeHerdrError(err)
+		}
+		code, unknown := classifyHerdrCommandError(err)
+		if unknown {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, code, "Herdr prompt 状态未知，请刷新确认", false
+			return res, sanitizeHerdrError(err)
+		}
+		if code == "herdr_cli_contract" {
+			res.State, res.Code, res.Message, res.Retryable = host.StateFailed, code, herdrContractMessage(), false
+			return res, sanitizeHerdrError(err)
+		}
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, code, SanitizeDiagnosticText(err.Error()), false
 		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "sent"
 	return res, nil
 }
 
-// StartAgent spawns an allowlisted agent CLI inside a Herdr workspace.
+// StartAgent is intentionally disabled in Clavis 1.0. Herdr 0.9.5 requires a
+// pre-existing interactive pane, so launch remains a two-step 1.1 operation.
 func (c *HerdrController) StartAgent(ctx context.Context, workspace, agentCLI, name string) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
-	if containsCLIControl(agentCLI) {
-		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "disallowed_agent_cli", "Agent CLI 含有控制字符", false
-		return res, fmt.Errorf("agentsession: control character in agent CLI")
-	}
-	cli := strings.ToLower(strings.TrimSpace(agentCLI))
-	if !allowedHerdrAgentCLIs[cli] {
-		res.State, res.Code, res.Message = host.StateFailed, "disallowed_agent_cli", "仅允许启动受信任白名单 Agent (claude/codex/pi/agy/gemini/opencode)"
-		return res, fmt.Errorf("agentsession: disallowed agent CLI")
-	}
-	ws := strings.TrimSpace(workspace)
-	if containsCLIControl(workspace) {
-		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "工作区 ID 含有控制字符"
-		return res, fmt.Errorf("agentsession: control character in workspace")
-	}
-	if ws != "" && isUnsafeCLIIdentifier(ws) {
-		res.State, res.Code, res.Message = host.StateFailed, "invalid_workspace", "工作区 ID 不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe workspace")
-	}
-	nm := strings.TrimSpace(name)
-	if containsCLIControl(name) {
-		res.State, res.Code, res.Message = host.StateFailed, "invalid_name", "名称含有控制字符"
-		return res, fmt.Errorf("agentsession: control character in agent name")
-	}
-	if nm != "" && isUnsafeCLIIdentifier(nm) {
-		res.State, res.Code, res.Message = host.StateFailed, "invalid_name", "名称不能以 - 开头"
-		return res, fmt.Errorf("agentsession: unsafe agent name")
-	}
-	path, ok := c.resolveBinary()
-	if !ok {
-		res.State, res.Code, res.Message = host.StateFailed, "herdr_unavailable", "未检测到 herdr"
-		return res, fmt.Errorf("herdr binary not found")
-	}
-	args := []string{"agent", "start", "--agent", cli}
-	if ws != "" {
-		args = append(args, "--workspace", ws)
-	}
-	if nm != "" {
-		args = append(args, "--name", nm)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if _, err := c.executor.Output(callCtx, path, args...); err != nil {
-		if callCtx.Err() == context.DeadlineExceeded {
-			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "agent_start_timeout", "启动 Agent 超时，状态未知", false
-			return res, sanitizeHerdrError(err)
-		}
-		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "agent_start_failed", SanitizeDiagnosticText(err.Error()), true
-		return res, sanitizeHerdrError(err)
-	}
-	res.State, res.Code = host.StateReady, "started"
-	return res, nil
+	res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "herdr_start_requires_pane", "Herdr start requires an existing interactive pane", false
+	return res, fmt.Errorf("agentsession: herdr start requires an existing pane")
 }
 
-// WaitState waits via `herdr agent wait <target> --state <state>` for completion/idle notifications.
+// WaitState waits via `herdr agent wait <target> --until <state> --timeout <ms>`
+// for completion/idle notifications.
 func (c *HerdrController) WaitState(ctx context.Context, target, state string, timeout time.Duration) (host.OperationResult, error) {
 	res := host.OperationResult{ObservedAt: time.Now()}
 	if containsCLIControl(target) {
@@ -364,15 +534,40 @@ func (c *HerdrController) WaitState(ctx context.Context, target, state string, t
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	caps, probeErr := c.Probe(ctx)
+	if probeErr != nil {
+		if errors.Is(probeErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "wait_timeout", "Herdr capability probe timed out", false
+		} else {
+			res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "herdr_incompatible", herdrContractMessage(), false
+		}
+		return res, probeErr
+	}
+	if !caps.WaitUntil {
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "herdr_incompatible", herdrContractMessage(), false
+		return res, newHerdrIncompatibleError("wait --until capability missing")
+	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	secs := max(1, int(timeout.Seconds()))
-	if _, err := c.executor.Output(callCtx, path, "agent", "wait", target, "--state", state, "--timeout", fmt.Sprintf("%d", secs)); err != nil {
-		if callCtx.Err() == context.DeadlineExceeded {
+	timeoutMS := timeout.Milliseconds()
+	if timeoutMS <= 0 {
+		timeoutMS = 1
+	}
+	if _, err := c.executor.Output(callCtx, path, "agent", "wait", target, "--until", state, "--timeout", fmt.Sprintf("%d", timeoutMS)); err != nil {
+		if callCtx.Err() != nil {
 			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, "wait_timeout", "等待状态超时", false
 			return res, sanitizeHerdrError(err)
 		}
-		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, "wait_failed", SanitizeDiagnosticText(err.Error()), false
+		code, unknown := classifyHerdrCommandError(err)
+		if unknown {
+			res.State, res.Code, res.Message, res.Retryable = host.StateUnknown, code, "Herdr wait 状态未知，请刷新确认", false
+			return res, sanitizeHerdrError(err)
+		}
+		if code == "herdr_cli_contract" {
+			res.State, res.Code, res.Message, res.Retryable = host.StateFailed, code, herdrContractMessage(), false
+			return res, sanitizeHerdrError(err)
+		}
+		res.State, res.Code, res.Message, res.Retryable = host.StateFailed, code, SanitizeDiagnosticText(err.Error()), false
 		return res, sanitizeHerdrError(err)
 	}
 	res.State, res.Code = host.StateReady, "matched"

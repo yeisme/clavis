@@ -21,7 +21,7 @@ import (
 // unexpired, disarm it, mark the send in flight — and only then does the click
 // start a goroutine. A second click finds nothing armed. The UI used to leave
 // the button armed until the CLI returned, so a double click started a second
-// `herdr agent send`; spec §4.6 forbids duplicate delivery, and a terminal
+// `herdr agent prompt`; spec §4.6 forbids duplicate delivery, and a terminal
 // cannot take a prompt back.
 
 // agentSendArmed reports whether cs holds an armed, unexpired send confirmation.

@@ -296,7 +296,7 @@ func (c *AppController) SendHerdrPrompt(target, message string, confirmed bool) 
 	return c.runHerdrPromptSend(key, target, message, confirmed)
 }
 
-// runHerdrPromptSend runs a send whose in-flight mark is already set, and
+// runHerdrPromptSend runs a prompt whose in-flight mark is already set, and
 // clears it when the control plane returns.
 func (c *AppController) runHerdrPromptSend(key, target, message string, confirmed bool) (host.OperationResult, error) {
 	defer c.endAgentSend(key)
@@ -324,6 +324,13 @@ func (c *AppController) runHerdrPromptSend(key, target, message string, confirme
 			// draft: it stays, and so does the composer it was typed into.
 			cs.promptOpen = false
 			cs.promptDraft = ""
+		} else if res.State == host.StateFailed {
+			// A known rejection, including a Herdr CLI contract mismatch or a
+			// leading-dash prompt, never spends the user's draft.
+			cs.promptOpen = true
+			if cs.promptDraft == "" {
+				cs.promptDraft = sent
+			}
 		}
 		st.pruneIfEmptyLocked(key)
 	}

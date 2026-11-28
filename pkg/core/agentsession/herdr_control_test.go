@@ -12,10 +12,10 @@ import (
 )
 
 type mockHerdrControlExec struct {
-	mu      sync.Mutex
-	calls   []string
-	listOut string
-	sendErr error
+	mu        sync.Mutex
+	calls     []string
+	listOut   string
+	promptErr error
 }
 
 func (m *mockHerdrControlExec) LookPath(string) (string, error) { return "/usr/local/bin/herdr", nil }
@@ -27,8 +27,23 @@ func (m *mockHerdrControlExec) Output(_ context.Context, _ string, args ...strin
 	if len(args) >= 2 && args[0] == "agent" && args[1] == "list" {
 		return []byte(m.listOut), nil
 	}
-	if len(args) >= 2 && args[0] == "agent" && args[1] == "send" && m.sendErr != nil {
-		return nil, m.sendErr
+	if len(args) == 1 && args[0] == "status" {
+		return []byte("status: running\nversion: 0.9.5\nendpoint_compatible: yes\n"), nil
+	}
+	if len(args) == 2 && args[0] == "agent" && args[1] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "prompt" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent prompt --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "wait" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent wait --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "start" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent start --help")), nil
+	}
+	if len(args) >= 2 && args[0] == "agent" && args[1] == "prompt" && m.promptErr != nil {
+		return nil, m.promptErr
 	}
 	return []byte("{}"), nil
 }
@@ -62,20 +77,20 @@ func TestHerdrControllerSecurityGatesAndCommands(t *testing.T) {
 	if err != nil || res.State != host.StateReady {
 		t.Fatalf("expected valid SendPrompt ready, got res=%+v err=%v", res, err)
 	}
+	if got := exec.calls[len(exec.calls)-1]; got != "agent prompt w4:p1 continue step 2" {
+		t.Fatalf("SendPrompt argv = %q, want agent prompt target text", got)
+	}
 
-	// 5. Ambiguous SendPrompt failure returns StateUnknown with Retryable=false.
-	exec.sendErr = errors.New("broken pipe")
+	// 5. A plain command error falls back to the CLI-contract classification.
+	exec.promptErr = errors.New("broken pipe")
 	res, err = ctrl.SendPrompt(context.Background(), SendPromptRequest{Target: "w4:p1", Message: "retry check", Confirmed: true})
-	if err == nil || res.State != host.StateUnknown || res.Retryable {
-		t.Fatalf("expected StateUnknown & non-retryable on ambiguous send failure, got res=%+v err=%v", res, err)
+	if err == nil || res.State != host.StateFailed || res.Code != "herdr_cli_contract" || res.Retryable {
+		t.Fatalf("expected herdr_cli_contract failure, got res=%+v err=%v", res, err)
 	}
 
-	// 6. StartAgent allowlists CLIs cleanly and blocks untrusted binaries.
-	if _, err := ctrl.StartAgent(context.Background(), "w4", "rm", ""); err == nil {
-		t.Fatal("expected StartAgent to reject disallowed CLI")
-	}
-	if res, err := ctrl.StartAgent(context.Background(), "w4", "codex", "helper"); err != nil || res.State != host.StateReady {
-		t.Fatalf("StartAgent codex failed: res=%+v err=%v", res, err)
+	// 6. StartAgent is disabled until the 1.1 two-step pane flow.
+	if res, err := ctrl.StartAgent(context.Background(), "w4", "codex", "helper"); err == nil || res.State != host.StateFailed || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("expected herdr_start_requires_pane, got res=%+v err=%v", res, err)
 	}
 
 	// 7. Rename & WaitState & FocusWorkspace run expected commands.
@@ -90,6 +105,25 @@ func TestHerdrControllerSecurityGatesAndCommands(t *testing.T) {
 	}
 }
 
+func TestHerdrProbeCachesThe095Capabilities(t *testing.T) {
+	exec := &mockHerdrMatrixExec{}
+	ctrl := NewHerdrController(exec)
+	first, err := ctrl.Probe(context.Background())
+	if err != nil || !first.Prompt || !first.WaitUntil || !first.StartPane {
+		t.Fatalf("Probe capabilities = %+v err=%v", first, err)
+	}
+	second, err := ctrl.Probe(context.Background())
+	if err != nil || second != first {
+		t.Fatalf("cached Probe capabilities = %+v err=%v", second, err)
+	}
+	exec.mu.Lock()
+	calls := append([][]string(nil), exec.calls...)
+	exec.mu.Unlock()
+	if len(calls) != 5 {
+		t.Fatalf("Probe made %d calls, want one status and four grammar reads: %v", len(calls), calls)
+	}
+}
+
 type mockHerdrMatrixExec struct {
 	mu          sync.Mutex
 	lookPathErr error
@@ -99,6 +133,15 @@ type mockHerdrMatrixExec struct {
 	block       bool
 	calls       [][]string
 }
+
+type mockHerdrExitError struct {
+	code   int
+	stderr []byte
+}
+
+func (e *mockHerdrExitError) Error() string  { return "herdr command failed" }
+func (e *mockHerdrExitError) ExitCode() int  { return e.code }
+func (e *mockHerdrExitError) Stderr() []byte { return e.stderr }
 
 func (m *mockHerdrMatrixExec) LookPath(string) (string, error) {
 	if m.lookPathErr != nil {
@@ -116,6 +159,21 @@ func (m *mockHerdrMatrixExec) Output(ctx context.Context, _ string, args ...stri
 			return nil, m.listErr
 		}
 		return []byte(m.listOut), nil
+	}
+	if len(args) == 1 && args[0] == "status" {
+		return []byte("status: running\nversion: 0.9.5\nendpoint_compatible: yes\n"), nil
+	}
+	if len(args) == 2 && args[0] == "agent" && args[1] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "prompt" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent prompt --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "wait" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent wait --help")), nil
+	}
+	if len(args) == 3 && args[0] == "agent" && args[1] == "start" && args[2] == "--help" {
+		return []byte(herdrUsageSectionForTest("herdr agent start --help")), nil
 	}
 	if m.block {
 		<-ctx.Done()
@@ -232,19 +290,12 @@ func TestHerdrControlErrorAndBoundaryPaths(t *testing.T) {
 		t.Fatalf("SendPrompt match by session value failed: %+v %v", res, err)
 	}
 
-	// StartAgent optional flags, case-insensitive allowlist, and errors.
-	if res, err := noBin.StartAgent(context.Background(), "w4", "codex", ""); err == nil || res.Code != "herdr_unavailable" {
-		t.Fatalf("StartAgent no binary: %+v %v", res, err)
+	// StartAgent is disabled until the existing-pane flow lands in 1.1.
+	if res, err := noBin.StartAgent(context.Background(), "w4", "codex", ""); err == nil || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("StartAgent disabled contract: %+v %v", res, err)
 	}
-	startExec := &mockHerdrMatrixExec{}
-	if res, err := NewHerdrController(startExec).StartAgent(context.Background(), "", " CoDeX ", ""); err != nil || res.Code != "started" {
-		t.Fatalf("StartAgent case-insensitive codex failed: %+v %v", res, err)
-	}
-	if got := strings.Join(startExec.calls[0], " "); got != "agent start --agent codex" {
-		t.Fatalf("StartAgent without workspace/name should omit optional flags, got %q", got)
-	}
-	if res, err := NewHerdrController(&mockHerdrMatrixExec{err: errors.New("spawn err")}).StartAgent(context.Background(), "w4", "agy", "a1"); err == nil || res.Code != "agent_start_failed" || !res.Retryable {
-		t.Fatalf("StartAgent execution failure: %+v %v", res, err)
+	if res, err := NewHerdrController(&mockHerdrMatrixExec{err: errors.New("spawn err")}).StartAgent(context.Background(), "w4", "agy", "a1"); err == nil || res.Code != "herdr_start_requires_pane" || res.Retryable {
+		t.Fatalf("StartAgent disabled execution: %+v %v", res, err)
 	}
 
 	// WaitState empty target, defaults, timeout, and error.
@@ -258,14 +309,14 @@ func TestHerdrControlErrorAndBoundaryPaths(t *testing.T) {
 	if res, err := NewHerdrController(waitExec).WaitState(context.Background(), "w4:p1", "", 0); err != nil || res.Code != "matched" {
 		t.Fatalf("WaitState defaults failed: %+v %v", res, err)
 	}
-	if got := strings.Join(waitExec.calls[0], " "); got != "agent wait w4:p1 --state idle --timeout 30" {
+	if got := strings.Join(waitExec.calls[len(waitExec.calls)-1], " "); got != "agent wait w4:p1 --until idle --timeout 30000" {
 		t.Fatalf("WaitState default args = %q", got)
 	}
 	if res, err := NewHerdrController(&mockHerdrMatrixExec{block: true}).WaitState(expiredCtx, "w4:p1", "idle", time.Second); err == nil || res.Code != "wait_timeout" || res.State != host.StateUnknown {
 		t.Fatalf("WaitState timeout: %+v %v", res, err)
 	}
-	if res, err := NewHerdrController(&mockHerdrMatrixExec{err: errors.New("closed")}).WaitState(context.Background(), "w4:p1", "idle", time.Second); err == nil || res.Code != "wait_failed" || res.Retryable {
-		t.Fatalf("WaitState error: %+v %v", res, err)
+	if res, err := NewHerdrController(&mockHerdrMatrixExec{err: errors.New("closed")}).WaitState(context.Background(), "w4:p1", "idle", time.Second); err == nil || res.Code != "herdr_cli_contract" || res.State != host.StateFailed || res.Retryable {
+		t.Fatalf("WaitState contract error: %+v %v", res, err)
 	}
 }
 
@@ -333,6 +384,38 @@ func TestHerdrSendPromptBlocksUnifiedSecretPatterns(t *testing.T) {
 	}
 }
 
+func TestHerdr095PromptGrammarAndErrorClassification(t *testing.T) {
+	base := `[{"pane_id":"w4:p1","name":"coder","agent":"codex","agent_status":"idle"}]`
+
+	leadingDash := NewHerdrController(&mockHerdrMatrixExec{listOut: base})
+	if res, err := leadingDash.SendPrompt(context.Background(), SendPromptRequest{Target: "w4:p1", Message: "-probe", Confirmed: true}); err == nil || res.Code != "prompt_leading_dash" || res.State != host.StateFailed || res.Retryable {
+		t.Fatalf("leading-dash prompt was not rejected before CLI: res=%+v err=%v", res, err)
+	}
+
+	contract := NewHerdrController(&mockHerdrMatrixExec{listOut: base, err: &mockHerdrExitError{code: 2, stderr: []byte("usage: invalid")}})
+	if res, err := contract.SendPrompt(context.Background(), SendPromptRequest{Target: "w4:p1", Message: "continue", Confirmed: true}); err == nil || res.Code != "herdr_cli_contract" || res.State != host.StateFailed || res.Retryable {
+		t.Fatalf("exit 2 was not classified as CLI contract: res=%+v err=%v", res, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		code string
+		want host.OperationState
+	}{
+		{name: "timeout", code: "timeout", want: host.StateUnknown},
+		{name: "stalled", code: "agent_prompt_stalled", want: host.StateUnknown},
+		{name: "server", code: "agent_not_found", want: host.StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &mockHerdrMatrixExec{listOut: base, err: &mockHerdrExitError{code: 1, stderr: []byte(`{"error":{"code":"` + tc.code + `","message":"redacted"}}`)}}
+			res, err := NewHerdrController(exec).SendPrompt(context.Background(), SendPromptRequest{Target: "w4:p1", Message: "continue", Confirmed: true})
+			if err == nil || res.Code != tc.code || res.State != tc.want || res.Retryable {
+				t.Fatalf("error code %s classified incorrectly: res=%+v err=%v", tc.code, res, err)
+			}
+		})
+	}
+}
+
 func TestHerdrControlRejectsLeadingDashOptionInjection(t *testing.T) {
 	exec := &mockHerdrMatrixExec{
 		listOut: `{"result":{"agents":[{"pane_id":"-evil","name":"--help","agent":"codex","agent_status":"idle"}]}}`,
@@ -363,11 +446,11 @@ func TestHerdrControlRejectsLeadingDashOptionInjection(t *testing.T) {
 	if res, err := ctrl.SendPrompt(context.Background(), SendPromptRequest{Target: "-evil", Message: "hi", Confirmed: true}); err == nil || res.Code != "invalid_target" {
 		t.Fatalf("SendPrompt leading dash target: res=%+v err=%v", res, err)
 	}
-	if res, err := ctrl.StartAgent(context.Background(), "--workspace-evil", "codex", ""); err == nil || res.Code != "invalid_workspace" {
-		t.Fatalf("StartAgent leading dash workspace: res=%+v err=%v", res, err)
+	if res, err := ctrl.StartAgent(context.Background(), "--workspace-evil", "codex", ""); err == nil || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("StartAgent disabled contract: res=%+v err=%v", res, err)
 	}
-	if res, err := ctrl.StartAgent(context.Background(), "w4", "codex", "--exec"); err == nil || res.Code != "invalid_name" {
-		t.Fatalf("StartAgent leading dash name: res=%+v err=%v", res, err)
+	if res, err := ctrl.StartAgent(context.Background(), "w4", "codex", "--exec"); err == nil || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("StartAgent disabled name contract: res=%+v err=%v", res, err)
 	}
 	if res, err := ctrl.WaitState(context.Background(), "--timeout", "idle", time.Second); err == nil || res.Code != "invalid_target" {
 		t.Fatalf("WaitState leading dash target: res=%+v err=%v", res, err)

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,15 +22,37 @@ import (
 	"github.com/yeisme/clavis/pkg/core/i18n"
 )
 
-// blockingSendCLI is a Herdr CLI whose `agent send` blocks until released, so a
-// test can observe what a second click does while the first send is in flight.
+func herdrUsageForUITest(section string) string {
+	_, source, _, ok := runtime.Caller(0)
+	if !ok {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(source), "..", "pkg", "core", "agentsession", "testdata", "herdr-0.9.5-usage.txt"))
+	if err != nil {
+		return ""
+	}
+	marker := "### " + section
+	start := strings.Index(string(data), marker)
+	if start < 0 {
+		return ""
+	}
+	start = strings.IndexByte(string(data[start:]), '\n') + start + 1
+	rest := string(data[start:])
+	if end := strings.Index(rest, "\n### "); end >= 0 {
+		rest = rest[:end]
+	}
+	return strings.TrimSpace(rest)
+}
+
+// blockingSendCLI is a Herdr CLI whose `agent prompt` blocks until released, so a
+// test can observe what a second click does while the first prompt is in flight.
 type blockingSendCLI struct {
-	mu        sync.Mutex
-	calls     []string
-	sendCalls int
-	release   chan struct{}
-	agents    string
-	workspc   string
+	mu          sync.Mutex
+	calls       []string
+	promptCalls int
+	release     chan struct{}
+	agents      string
+	workspc     string
 }
 
 func newBlockingSendCLI() *blockingSendCLI {
@@ -50,9 +75,19 @@ func (b *blockingSendCLI) Output(ctx context.Context, _ string, args ...string) 
 		return []byte(b.agents), nil
 	case len(args) >= 2 && args[0] == "workspace" && args[1] == "list":
 		return []byte(b.workspc), nil
-	case len(args) >= 2 && args[0] == "agent" && args[1] == "send":
+	case len(args) == 1 && args[0] == "status":
+		return []byte("status: running\nversion: 0.9.5\nendpoint_compatible: yes\n"), nil
+	case len(args) == 2 && args[0] == "agent" && args[1] == "--help":
+		return []byte(herdrUsageForUITest("herdr agent --help")), nil
+	case len(args) == 3 && args[0] == "agent" && args[1] == "prompt" && args[2] == "--help":
+		return []byte(herdrUsageForUITest("herdr agent prompt --help")), nil
+	case len(args) == 3 && args[0] == "agent" && args[1] == "wait" && args[2] == "--help":
+		return []byte(herdrUsageForUITest("herdr agent wait --help")), nil
+	case len(args) == 3 && args[0] == "agent" && args[1] == "start" && args[2] == "--help":
+		return []byte(herdrUsageForUITest("herdr agent start --help")), nil
+	case len(args) >= 2 && args[0] == "agent" && args[1] == "prompt":
 		b.mu.Lock()
-		b.sendCalls++
+		b.promptCalls++
 		b.mu.Unlock()
 		select {
 		case <-b.release:
@@ -66,7 +101,7 @@ func (b *blockingSendCLI) Output(ctx context.Context, _ string, args ...string) 
 func (b *blockingSendCLI) sends() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.sendCalls
+	return b.promptCalls
 }
 
 func (b *blockingSendCLI) callCount(prefix string) int {
@@ -139,7 +174,7 @@ func openAgentPromptForTest(t *testing.T, ctrl *AppController, s agentsession.Se
 
 // Two quick clicks on "Confirm Send" must deliver the prompt once. The UI used
 // to keep the confirm button armed until the CLI returned, so a double click
-// started a second `herdr agent send` (spec §4.6 forbids duplicate delivery).
+// started a second `herdr agent prompt` (spec §4.6 forbids duplicate delivery).
 func TestAgentConfirmSendDoubleClickDeliversOnce(t *testing.T) {
 	prev := i18n.Current()
 	defer i18n.SetLanguage(prev)
@@ -167,7 +202,7 @@ func TestAgentConfirmSendDoubleClickDeliversOnce(t *testing.T) {
 	time.Sleep(150 * time.Millisecond) // give a duplicate goroutine time to arrive
 	close(cli.release)
 	if got := cli.sends(); got != 1 {
-		t.Fatalf("double-clicking Confirm Send ran `agent send` %d times, want exactly 1", got)
+		t.Fatalf("double-clicking Confirm Send ran `agent prompt` %d times, want exactly 1", got)
 	}
 }
 
@@ -414,14 +449,13 @@ func TestSendHerdrPromptRefusesASecondSendWhileOneIsInFlight(t *testing.T) {
 	}
 }
 
-// An ambiguous delivery is never retried and its draft is spent: keeping it
-// armable would invite exactly the duplicate the control plane refuses to make.
-func TestSendHerdrPromptUnknownOutcomeSpendsTheDraftAndNeverRetries(t *testing.T) {
+// A known Herdr contract failure is never retried and keeps the user's draft.
+func TestSendHerdrPromptContractFailureKeepsTheDraft(t *testing.T) {
 	useEnglish(t)
 	cli := &mockHerdrManageCLI{
-		workspc: `{"result":{"workspaces":[{"workspace_id":"w4","label":"clavis"}]}}`,
-		agents:  `{"result":{"agents":[{"agent":"codex","agent_session":{"value":"s-1"},"agent_status":"working","name":"coder","pane_id":"w4:p1","workspace_id":"w4"}]}}`,
-		sendErr: errors.New("eof"),
+		workspc:   `{"result":{"workspaces":[{"workspace_id":"w4","label":"clavis"}]}}`,
+		agents:    `{"result":{"agents":[{"agent":"codex","agent_session":{"value":"s-1"},"agent_status":"working","name":"coder","pane_id":"w4:p1","workspace_id":"w4"}]}}`,
+		promptErr: errors.New("eof"),
 	}
 	ctrl := newHerdrControllerForTest(t, cli)
 	waitUntil(t, 3*time.Second, func() bool { s, _ := ctrl.cachedAgentData(); return len(s) > 0 }, "session discovered")
@@ -432,8 +466,8 @@ func TestSendHerdrPromptUnknownOutcomeSpendsTheDraftAndNeverRetries(t *testing.T
 	st.mu.Unlock()
 
 	res, err := ctrl.SendHerdrPrompt("w4:p1", "do it", true)
-	if err == nil || res.State != host.StateUnknown || res.Retryable {
-		t.Fatalf("an ambiguous delivery must be unknown and non-retryable: res=%+v err=%v", res, err)
+	if err == nil || res.State != host.StateFailed || res.Code != "herdr_cli_contract" || res.Retryable {
+		t.Fatalf("a contract failure must be failed and non-retryable: res=%+v err=%v", res, err)
 	}
 	st.mu.Lock()
 	cs = st.sessionLocked("w4:p1", false)
@@ -444,17 +478,17 @@ func TestSendHerdrPromptUnknownOutcomeSpendsTheDraftAndNeverRetries(t *testing.T
 		open, draft, armed, msg, errFlag = cs.promptOpen, cs.promptDraft, cs.confirmArmed, cs.statusMsg, cs.statusIsErr
 	}
 	st.mu.Unlock()
-	if open || draft != "" || armed {
-		t.Fatalf("the spent draft is still armable: open=%v draft=%q armed=%v", open, draft, armed)
+	if !open || draft != "do it" || armed {
+		t.Fatalf("the known failure did not preserve the draft: open=%v draft=%q armed=%v", open, draft, armed)
 	}
-	if want := "Delivery unknown — do not resend. Pull the output to check."; msg != want || !errFlag {
-		t.Fatalf("status = %q (error=%v), want %q as a warning", msg, errFlag, want)
+	if !strings.Contains(msg, "Herdr CLI contract") || !errFlag {
+		t.Fatalf("status = %q (error=%v), want the contract warning", msg, errFlag)
 	}
 	sends := func() (n int, reads bool) {
 		cli.mu.Lock()
 		defer cli.mu.Unlock()
 		for _, c := range cli.calls {
-			if strings.HasPrefix(c, "agent send") {
+			if strings.HasPrefix(c, "agent prompt w4:p1") {
 				n++
 			}
 			if strings.HasPrefix(c, "agent read") {
@@ -463,11 +497,8 @@ func TestSendHerdrPromptUnknownOutcomeSpendsTheDraftAndNeverRetries(t *testing.T
 		}
 		return n, reads
 	}
-	// The read-only check of the pane runs; a second send never does.
-	waitUntil(t, 3*time.Second, func() bool { _, r := sends(); return r }, "the pane's output is pulled so the user can verify")
-	time.Sleep(100 * time.Millisecond)
 	if n, _ := sends(); n != 1 {
-		t.Fatalf("`agent send` ran %d times after an unknown outcome, want exactly 1 (never retried)", n)
+		t.Fatalf("`agent prompt` ran %d times after a contract failure, want exactly 1", n)
 	}
 }
 
@@ -553,11 +584,14 @@ func TestStartAgentTakesAnArmThenConfirmStepAndIsGuarded(t *testing.T) {
 	}
 	tt.Frame()
 	_ = tt.Click("Confirm launch") // the double click: the confirmation is spent
-	waitUntil(t, 3*time.Second, func() bool { return len(startCalls(cli)) == 1 }, "the confirmed launch runs")
-	time.Sleep(100 * time.Millisecond)
-	calls := startCalls(cli)
-	if len(calls) != 1 || calls[0] != "agent start --agent codex --workspace w4" {
-		t.Fatalf("start calls = %v, want exactly `agent start --agent codex --workspace w4`", calls)
+	waitUntil(t, 3*time.Second, func() bool {
+		st := agentManageStateFor(ctrl)
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return strings.Contains(st.statusMsg, "Herdr start requires")
+	}, "the disabled launch reports the pane requirement")
+	if calls := startCalls(cli); len(calls) != 0 {
+		t.Fatalf("disabled launch reached the CLI: %v", calls)
 	}
 }
 
@@ -613,8 +647,8 @@ func TestStartHerdrAgentRefusesASecondLaunchInFlight(t *testing.T) {
 		t.Fatalf("the refused launch reached the CLI: %d", n)
 	}
 	ctrl.endAgentStart()
-	if _, err := ctrl.StartHerdrAgent("w4", "codex", "x"); err != nil {
-		t.Fatalf("after the first launch ended, a new one must run: %v", err)
+	if res, err := ctrl.StartHerdrAgent("w4", "codex", "x"); err == nil || res.Code != "herdr_start_requires_pane" {
+		t.Fatalf("after the first launch ended, the pane requirement must remain: res=%+v err=%v", res, err)
 	}
 }
 
@@ -812,9 +846,14 @@ func TestStartAgentIsBoundToTheWorkspaceThatWasArmed(t *testing.T) {
 	if err := tt.Click("Confirm launch"); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, 5*time.Second, func() bool { return len(startCalls(cli)) == 1 }, "the confirmed launch runs")
-	if calls := startCalls(cli); calls[0] != "agent start --agent codex --workspace w4" {
-		t.Fatalf("launched %q, want it in the workspace that was confirmed (w4)", calls[0])
+	waitUntil(t, 3*time.Second, func() bool {
+		st := agentManageStateFor(ctrl)
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return strings.Contains(st.statusMsg, "Herdr start requires")
+	}, "the disabled launch reports the pane requirement")
+	if calls := startCalls(cli); len(calls) != 0 {
+		t.Fatalf("disabled launch reached the CLI: %v", calls)
 	}
 }
 
