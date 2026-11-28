@@ -23,6 +23,20 @@ type mockHerdrSourceExec struct {
 	calls     [][]string
 }
 
+type workspaceTimeoutHerdrExec struct {
+	*mockHerdrSourceExec
+}
+
+func (m *workspaceTimeoutHerdrExec) Output(ctx context.Context, _ string, args ...string) ([]byte, error) {
+	if len(args) >= 2 && args[0] == "workspace" && args[1] == "list" {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return m.mockHerdrSourceExec.Output(ctx, "", args...)
+}
+
 func (m *mockHerdrSourceExec) LookPath(string) (string, error) {
 	if m.lookErr != nil {
 		return "", m.lookErr
@@ -108,6 +122,19 @@ func TestHerdrClientReadOutputAndDiscovery(t *testing.T) {
 	sessions, diags := discoverHerdr(context.Background(), Options{HerdrExecutor: graceful, Now: time.Now})
 	if len(diags) != 1 || diags[0].Provider != "herdr.workspace" || len(sessions) != 1 || !sessions[0].PendingReview || sessions[0].WorkspaceLabel != "clavis" {
 		t.Fatalf("expected fallback CWD workspace label, waiting pending review, and workspace diagnostic, got sessions=%+v diags=%+v", sessions, diags)
+	}
+}
+
+func TestDiscoverHerdrKeepsAgentsWhenWorkspaceTimesOut(t *testing.T) {
+	exec := &workspaceTimeoutHerdrExec{mockHerdrSourceExec: &mockHerdrSourceExec{
+		agentsOut: []byte(`[{"agent":"codex","agent_status":"running","cwd":"/work/clavis","pane_id":"w4:p1","workspace_id":"w4"}]`),
+	}}
+	sessions, diagnostics := discoverHerdr(context.Background(), Options{HerdrExecutor: exec, Now: time.Now})
+	if len(sessions) != 1 || sessions[0].PaneID != "w4:p1" {
+		t.Fatalf("workspace timeout discarded successful agents: sessions=%+v diagnostics=%+v", sessions, diagnostics)
+	}
+	if len(diagnostics) != 1 || diagnostics[0].Provider != "herdr.workspace" || diagnostics[0].Code != "timeout" {
+		t.Fatalf("workspace timeout diagnostic = %+v", diagnostics)
 	}
 }
 

@@ -348,6 +348,7 @@ func agentStatusMessage(result host.OperationResult) string {
 }
 
 func agentOperationResult(sessions []agentsession.Session, diagnostics []agentsession.Diagnostic, hadCache bool) host.OperationResult {
+	diagnostics = agentDiagnosticsForUI(diagnostics)
 	result := host.OperationResult{State: host.StateReady, ObservedAt: time.Now()}
 	if len(diagnostics) == 0 {
 		return result
@@ -363,11 +364,29 @@ func agentOperationResult(sessions []agentsession.Session, diagnostics []agentse
 	return result
 }
 
+// agentDiagnosticsForUI drops best-effort Herdr workspace metadata failures.
+// Agent panes remain actionable when only the optional workspace list failed,
+// so the Agent tab must not turn that condition into a degraded source row.
+func agentDiagnosticsForUI(diagnostics []agentsession.Diagnostic) []agentsession.Diagnostic {
+	filtered := make([]agentsession.Diagnostic, 0, len(diagnostics))
+	for _, diagnostic := range diagnostics {
+		if strings.EqualFold(strings.TrimSpace(diagnostic.Provider), "herdr.workspace") {
+			continue
+		}
+		filtered = append(filtered, diagnostic)
+	}
+	return filtered
+}
+
 func agentOperationResultUnknown() host.OperationResult {
 	return host.OperationResult{State: host.StateUnknown, ObservedAt: time.Now(), Retryable: false}
 }
 
 func agentDiagnosticSummary(diagnostics []agentsession.Diagnostic) string {
+	diagnostics = agentDiagnosticsForUI(diagnostics)
+	if len(diagnostics) == 0 {
+		return ""
+	}
 	zh := i18n.IsChinese()
 	providers := make([]string, 0, len(diagnostics))
 	for _, diagnostic := range diagnostics {
@@ -388,7 +407,7 @@ func agentDiagnosticSummary(diagnostics []agentsession.Diagnostic) string {
 func (c *AppController) cachedAgentData() ([]agentsession.Session, []agentsession.Diagnostic) {
 	c.agentMu.RLock()
 	defer c.agentMu.RUnlock()
-	return append([]agentsession.Session(nil), c.agentSessions...), append([]agentsession.Diagnostic(nil), c.agentDiagnostics...)
+	return append([]agentsession.Session(nil), c.agentSessions...), agentDiagnosticsForUI(c.agentDiagnostics)
 }
 
 func (c *AppController) agentRefreshing() bool {
@@ -511,6 +530,7 @@ func agentItems(sessions []agentsession.Session, diagnostics []agentsession.Diag
 
 func agentItemsForResult(sessions []agentsession.Session, diagnostics []agentsession.Diagnostic, query string, result host.OperationResult) []engine.OmniboxItem {
 	zh := i18n.IsChinese()
+	diagnostics = agentDiagnosticsForUI(diagnostics)
 	trimmed := strings.TrimSpace(query)
 	if strings.HasPrefix(trimmed, "/") {
 		rest := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "/")))
@@ -774,7 +794,7 @@ func (c *AppController) AgentRefresh() {
 	if c.isClosed() {
 		return
 	}
-	go c.refreshAgentSessions()
+	c.startBackground(c.refreshAgentSessions)
 }
 
 func (c *AppController) agentRefreshRetryable() bool {

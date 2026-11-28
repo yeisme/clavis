@@ -234,6 +234,7 @@ func (c *AppController) OpenConsole() {
 	if c == nil {
 		return
 	}
+	c.ClearConsoleTransient()
 	c.SetConsoleTab(ConsoleTabOverview)
 	c.OpenManagementView()
 	c.RefreshConsoleAsync()
@@ -245,6 +246,7 @@ func (c *AppController) OpenConsoleWindow() {
 	if c == nil {
 		return
 	}
+	c.ClearConsoleTransient()
 	c.RefreshConsoleAsync()
 	c.mu.Lock()
 	fn := c.OnOpenConsoleWindow

@@ -194,14 +194,8 @@ func BuildQuickJumpItems(state State, cfg config.ClavisConfig, rest string) []Om
 			continue
 		}
 		resolvedTarget := strings.TrimSpace(b.Target)
-		scoreQuery := filterQuery
-		if strings.Contains(resolvedTarget, "{query}") {
-			queryRest := filterQuery
-			if len(tokens) > 0 && bookmarkAliasMatches(b, tokens[0]) {
-				queryRest = strings.Join(tokens[1:], " ")
-				scoreQuery = tokens[0]
-			}
-			resolvedTarget = expandQuickJumpTemplate(resolvedTarget, queryRest)
+		if strings.Contains(resolvedTarget, "{query}") && len(tokens) > 0 && bookmarkAliasMatches(b, tokens[0]) {
+			resolvedTarget = expandQuickJumpTemplate(resolvedTarget, strings.Join(tokens[1:], " "))
 		}
 		if kind != string(config.QuickJumpURL) {
 			resolvedTarget = expandHomeTilde(resolvedTarget)
@@ -209,7 +203,7 @@ func BuildQuickJumpItems(state State, cfg config.ClavisConfig, rest string) []Om
 		if resolvedTarget == "" {
 			continue
 		}
-		keywords := append([]string{b.ID, b.Name, b.Target, resolvedTarget, string(b.Kind), scoreQuery}, b.Tags...)
+		keywords := append([]string{b.ID, b.Name, b.Target, string(b.Kind)}, b.Tags...)
 		base := quickJumpBaseScore(kind) - 20
 		if b.Favorite {
 			base += 140
@@ -284,13 +278,7 @@ func BuildQuickJumpItems(state State, cfg config.ClavisConfig, rest string) []Om
 
 	if filterQuery == "" {
 		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].Score != candidates[j].Score {
-				return candidates[i].Score > candidates[j].Score
-			}
-			if strings.ToLower(candidates[i].Title) != strings.ToLower(candidates[j].Title) {
-				return strings.ToLower(candidates[i].Title) < strings.ToLower(candidates[j].Title)
-			}
-			return candidates[i].ID < candidates[j].ID
+			return candidates[i].Score > candidates[j].Score
 		})
 		return candidates
 	}

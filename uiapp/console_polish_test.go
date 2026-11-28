@@ -303,6 +303,22 @@ func TestClosingTheConsoleWindowForgetsTheVisit(t *testing.T) {
 	}
 }
 
+func TestOpeningTheConsoleStartsFreshTransientState(t *testing.T) {
+	useEnglish(t)
+	freezeConsole(t)
+	ctrl, _, _, _ := newConsoleTestController(t)
+	ctrl.RequestConsoleConfirm("orphan_gc")
+	ctrl.console.mu.Lock()
+	ctrl.console.lastOpMsg, ctrl.console.lastOpErr = "vacuum ok", "boom"
+	ctrl.console.mu.Unlock()
+
+	ctrl.OpenConsole()
+	s := ctrl.ConsoleSnapshot()
+	if s.PendingConfirm != "" || s.LastOpMessage != "" || s.LastOpErr != "" {
+		t.Fatalf("opening the Console reused the previous visit: %+v", s)
+	}
+}
+
 func TestConsoleAgentsTabLeadsWithWhatNeedsTheUser(t *testing.T) {
 	useEnglish(t)
 	freezeConsole(t)

@@ -218,14 +218,27 @@ func discoverHerdr(ctx context.Context, opts Options) ([]Session, []Diagnostic) 
 	var agentErr error
 	var workspaces []HerdrWorkspace
 	var workspaceErr error
-	for received := 0; received < 2; received++ {
+	agentReceived := false
+	workspaceReceived := false
+	for !agentReceived {
 		select {
 		case result := <-agentCh:
 			agents, agentErr = result.items, result.err
+			agentReceived = true
 		case result := <-workspaceCh:
 			workspaces, workspaceErr = result.items, result.err
+			workspaceReceived = true
 		case <-ctx.Done():
-			return nil, []Diagnostic{{Provider: "herdr", Code: "timeout", Message: "herdr daemon discovery timed out"}}
+			// Prefer an already completed agent read over the shared deadline.
+			// Workspace metadata is best-effort, so a slow workspace command must
+			// not discard useful Agent rows that arrived within the budget.
+			select {
+			case result := <-agentCh:
+				agents, agentErr = result.items, result.err
+				agentReceived = true
+			default:
+				return nil, []Diagnostic{{Provider: "herdr", Code: "timeout", Message: "herdr daemon discovery timed out"}}
+			}
 		}
 	}
 	if agentErr != nil {
@@ -234,6 +247,15 @@ func discoverHerdr(ctx context.Context, opts Options) ([]Session, []Diagnostic) 
 			code = "timeout"
 		}
 		return nil, []Diagnostic{{Provider: "herdr", Code: code, Message: "herdr daemon unreachable or list failed"}}
+	}
+	if !workspaceReceived {
+		select {
+		case result := <-workspaceCh:
+			workspaces, workspaceErr = result.items, result.err
+			workspaceReceived = true
+		case <-ctx.Done():
+			workspaceErr = context.DeadlineExceeded
+		}
 	}
 	wsLabels := make(map[string]string, len(workspaces))
 	workspaceByID := make(map[string]HerdrWorkspace, len(workspaces))

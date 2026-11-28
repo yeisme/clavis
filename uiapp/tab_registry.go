@@ -108,10 +108,9 @@ func (a *AppController) SetHubSurface(surface CapsuleHubSurface) {
 	if a == nil {
 		return
 	}
-	if surface != HubSurfaceManage {
-		// Leaving the Console must not leave an armed confirmation behind.
-		a.ClearConsoleTransient()
-	}
+	// Entering or leaving a Console hub starts a fresh visit and must not reuse
+	// an armed confirmation or the previous operation result.
+	a.ClearConsoleTransient()
 	if surface != HubSurfaceNone {
 		// A hub covers the Agent controls: their confirmations are not in view.
 		a.disarmAgentConfirms()
@@ -130,9 +129,7 @@ func (a *AppController) ToggleHubSurface(surface CapsuleHubSurface) CapsuleHubSu
 	if a == nil {
 		return next
 	}
-	if next != HubSurfaceManage {
-		a.ClearConsoleTransient()
-	}
+	a.ClearConsoleTransient()
 	if next != HubSurfaceNone {
 		a.disarmAgentConfirms()
 	}
