@@ -286,16 +286,27 @@ func TestDictionaryWatcherConcurrentLifecycleAndPathUpdatesStress(t *testing.T) 
 func TestDictionaryWatcherCancelsPendingDebounceWithoutCallback(t *testing.T) {
 	dir := t.TempDir()
 	var changes atomic.Int32
+	debounceScheduled := make(chan struct{})
 	w := NewDictionaryWatcher(dir, func() { changes.Add(1) },
 		WithDictionaryPollInterval(2*time.Millisecond),
 		WithDictionaryDebounce(200*time.Millisecond))
+	w.debounceScheduled = func() {
+		select {
+		case <-debounceScheduled:
+		default:
+			close(debounceScheduled)
+		}
+	}
 	if err := w.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	writeFileAtomic(t, filepath.Join(dir, "pending.clvdict"), []byte("pending"))
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-debounceScheduled:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not schedule the pending debounce")
+	}
 	w.Stop()
-	time.Sleep(250 * time.Millisecond)
 	if got := changes.Load(); got != 0 {
 		t.Fatalf("pending debounce fired after Stop: callback count=%d", got)
 	}

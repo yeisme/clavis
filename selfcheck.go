@@ -305,13 +305,6 @@ func runSelfCheck(w io.Writer) error {
 	fmt.Fprintf(w, "components: %d widgets, %d sources, %d scripts\n",
 		len(cfg.Components.Widgets), len(cfg.Components.Sources), len(cfg.Components.Scripts))
 
-	drill, err := runReleaseDrill()
-	if err != nil {
-		fmt.Fprintf(w, "release drill: failed: %v\n", err)
-		return err
-	}
-	fmt.Fprintln(w, formatReleaseDrill(drill))
-
 	fmt.Fprintln(w, "self-check ok")
 	return nil
 }

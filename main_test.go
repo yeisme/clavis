@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,7 +68,7 @@ func TestRunSmokeCheck_OutputAndNoUserConfigMutation(t *testing.T) {
 	if !strings.HasPrefix(got, wantPrefix) {
 		t.Fatalf("smoke-check output = %q, want prefix %q", got, wantPrefix)
 	}
-	if !strings.Contains(got, "schema=5") || !strings.Contains(got, "dictionary=ok") || !strings.Contains(got, "permissions=") {
+	if !strings.Contains(got, "schema="+strconv.Itoa(storage.AppSchemaVersion)) || !strings.Contains(got, "dictionary=ok") || !strings.Contains(got, "permissions=") {
 		t.Fatalf("smoke-check did not report isolated release drill: %q", got)
 	}
 

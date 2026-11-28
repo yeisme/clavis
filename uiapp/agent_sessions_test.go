@@ -398,15 +398,16 @@ func TestRefreshAgentSessionsUsesCodexSQLiteReader(t *testing.T) {
 	// A discovery gives the Codex reader one 500ms provider deadline to open the
 	// database and run its queries. A loaded -race run can miss it; Discover then
 	// reports a codex "timeout" diagnostic and no sessions, by design. Retry
-	// until the session is read: a wiring regression never reads it, and fails
-	// below with the diagnostics instead of an unexplained empty list.
+	// only that transient diagnostic a bounded number of times. Other failures
+	// must fail immediately so this test cannot turn a wiring regression into a
+	// long retry loop.
 	var (
 		found    *agentsession.Session
 		sessions []agentsession.Session
 		diags    []agentsession.Diagnostic
 		attempts int
 	)
-	for deadline := time.Now().Add(agentSettleTimeout); found == nil && time.Now().Before(deadline); {
+	for attempts = 0; attempts < 3 && found == nil; {
 		attempts++
 		ctrl.refreshAgentSessions()
 		sessions, diags = ctrl.cachedAgentData()
@@ -415,6 +416,19 @@ func TestRefreshAgentSessionsUsesCodexSQLiteReader(t *testing.T) {
 				found = &sessions[i]
 				break
 			}
+		}
+		if found != nil {
+			break
+		}
+		codexTimeout := false
+		for _, diagnostic := range diags {
+			if strings.EqualFold(diagnostic.Provider, "codex") && strings.EqualFold(diagnostic.Code, "timeout") {
+				codexTimeout = true
+				break
+			}
+		}
+		if !codexTimeout {
+			break
 		}
 	}
 	if found == nil {

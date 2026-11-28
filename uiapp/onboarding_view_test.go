@@ -21,6 +21,9 @@ func onboardingTester(ctrl *AppController, goos string) *ui.Tester {
 
 func setMockPerms(t *testing.T, ctrl *AppController, br *mockBridge, ax, im bool) {
 	t.Helper()
+	// Let the controller's startup work settle before changing the bridge state
+	// that the onboarding guide reads.
+	waitAgentRefreshSettled(t, ctrl)
 	br.mu.Lock()
 	screen := ax && im
 	br.perms = host.PermissionStatus{Accessibility: ax, InputMonitoring: im, ScreenRecording: screen, Granted: screen, Details: map[string]string{"screenRecording": map[bool]string{true: "granted", false: "denied"}[screen]}}
@@ -32,6 +35,9 @@ func setMockPerms(t *testing.T, ctrl *AppController, br *mockBridge, ax, im bool
 
 func setMockPermissionState(t *testing.T, ctrl *AppController, br *mockBridge, ax, im, screen bool, screenState string) {
 	t.Helper()
+	// Let the controller's startup work settle before changing the bridge state
+	// that the onboarding guide reads.
+	waitAgentRefreshSettled(t, ctrl)
 	br.mu.Lock()
 	br.perms = host.PermissionStatus{
 		Accessibility:   ax,

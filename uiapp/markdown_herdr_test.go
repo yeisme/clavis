@@ -106,13 +106,13 @@ func (m *mockHerdrLiveCLI) Output(_ context.Context, _ string, args ...string) (
 }
 
 type fakePaneFocuser struct {
-	mu       sync.Mutex
-	paneID   string
-	session  string
-	res      host.OperationResult
+	mu      sync.Mutex
+	paneID  string
+	session string
+	res     host.OperationResult
 }
 
-func (f *fakePaneFocuser) Name() string                         { return "fake-herdr-pane" }
+func (f *fakePaneFocuser) Name() string                            { return "fake-herdr-pane" }
 func (f *fakePaneFocuser) Available(context.Context) (bool, error) { return true, nil }
 func (f *fakePaneFocuser) Focus(_ context.Context, id string) (host.OperationResult, error) {
 	f.mu.Lock()
@@ -135,8 +135,8 @@ func TestAgentTabWithLiveHerdrOutputMarkdownAndHeaderPill(t *testing.T) {
 		t.Fatal(err)
 	}
 	mockCLI := &mockHerdrLiveCLI{
-		workspc: `{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"w4","label":"clavis","number":4,"agent_status":"working","focused":true}]}}`,
-		agents:  `{"id":"cli:agent:list","result":{"agents":[{"agent":"agy","agent_session":{"value":"sess-live-1"},"agent_status":"working","cwd":"/Users/alice/workspace/clavis","name":"clavis-fe","pane_id":"w4:pB","tab_id":"w4:t2","workspace_id":"w4","focused":true}]}}`,
+		workspc:  `{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"w4","label":"clavis","number":4,"agent_status":"working","focused":true}]}}`,
+		agents:   `{"id":"cli:agent:list","result":{"agents":[{"agent":"agy","agent_session":{"value":"sess-live-1"},"agent_status":"working","cwd":"/Users/alice/workspace/clavis","name":"clavis-fe","pane_id":"w4:pB","tab_id":"w4:t2","workspace_id":"w4","focused":true}]}}`,
 		readBody: "## Live Build\n- All checks green\n- secret=sk-neverleak123456\n",
 	}
 	ctrl := NewAppController(Options{

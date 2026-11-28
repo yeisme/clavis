@@ -29,12 +29,15 @@ type DictionaryWatcher struct {
 	debounce     time.Duration
 	onChange     func()
 	hashFile     func(string) ([32]byte, error)
-	mu           sync.Mutex
-	running      bool
-	starting     bool
-	cancel       context.CancelFunc
-	done         chan struct{}
-	startDone    chan struct{}
+	// debounceScheduled is a test synchronization edge for observing a pending
+	// debounce before cancellation. It is intentionally unexported.
+	debounceScheduled func()
+	mu                sync.Mutex
+	running           bool
+	starting          bool
+	cancel            context.CancelFunc
+	done              chan struct{}
+	startDone         chan struct{}
 }
 
 type DictionaryWatcherOption func(*DictionaryWatcher)
@@ -236,6 +239,9 @@ func (w *DictionaryWatcher) run(ctx context.Context, prev map[string]dictionaryD
 				timer.Reset(w.debounce)
 			}
 			debounce = timer.C
+			if w.debounceScheduled != nil {
+				w.debounceScheduled()
+			}
 		case <-debounce:
 			debounce = nil
 			if ctx.Err() != nil {

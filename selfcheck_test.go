@@ -34,19 +34,23 @@ func TestRunReleaseDrillExercisesIsolatedReleasePaths(t *testing.T) {
 	}
 }
 
-func TestRunSelfCheckReportsReleaseDrill(t *testing.T) {
+func TestRunSelfCheckRemainsReadOnlyWithMissingTMPDIR(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("CLAVIS_LOG_DIR", t.TempDir())
+	t.Setenv("TMPDIR", filepath.Join(fakeHome, "missing-tmp"))
 
 	var out bytes.Buffer
 	if err := runSelfCheck(&out); err != nil {
 		t.Fatalf("runSelfCheck: %v", err)
 	}
 	text := out.String()
-	if !strings.Contains(text, "release drill: config-files=") || !strings.Contains(text, "schema=5") || !strings.Contains(text, "dictionary=ok") {
-		t.Fatalf("self-check omitted release drill diagnostics:\n%s", text)
+	if !strings.Contains(text, "self-check ok") {
+		t.Fatalf("self-check did not complete successfully:\n%s", text)
+	}
+	if strings.Contains(text, "release drill") {
+		t.Fatalf("self-check ran the release drill:\n%s", text)
 	}
 	cfgDir := filepath.Join(fakeHome, ".config", "clavis")
 	if _, err := os.Stat(cfgDir); !os.IsNotExist(err) {

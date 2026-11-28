@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/yeisme/clavis/internal/diag"
 	"github.com/yeisme/clavis/pkg/core/agentsession"
 	"github.com/yeisme/clavis/pkg/core/clipboard"
 	"github.com/yeisme/clavis/pkg/core/config"
@@ -38,6 +41,7 @@ func TestMain(m *testing.M) {
 }
 
 func runHermetic(m *testing.M) int {
+	clearHermeticEnvironment()
 	home, err := os.MkdirTemp("", "clavis-uiapp-home-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "uiapp tests: cannot create a hermetic HOME:", err)
@@ -49,12 +53,30 @@ func runHermetic(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "uiapp tests: cannot set %s: %v\n", homeEnvVar(), err)
 		return 1
 	}
+	dataDir := diag.DefaultDataDir()
+	rel, relErr := filepath.Rel(home, dataDir)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		fmt.Fprintln(os.Stderr, "uiapp tests: DefaultDataDir escaped the hermetic HOME")
+		return 1
+	}
 	productionHerdrExecutor = defaultHerdrExecutor
 	defaultHerdrExecutor = func() agentsession.CommandExecutor { return disabledHerdrExecutor{} }
 	agentFocuserMu.Lock()
 	agentFocuser = agentsession.NewHerdrFocuserWithExecutor(disabledHerdrExecutor{})
 	agentFocuserMu.Unlock()
 	return m.Run()
+}
+
+func clearHermeticEnvironment() {
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if key == "CLAVIS_DATA_DIR" || key == "CLAVIS_LOG_DIR" || strings.HasPrefix(key, "XDG_") || strings.Contains(key, "API_KEY") || strings.Contains(key, "APIKEY") {
+			_ = os.Unsetenv(key)
+		}
+	}
 }
 
 // homeEnvVar is the variable os.UserHomeDir reads on this platform.

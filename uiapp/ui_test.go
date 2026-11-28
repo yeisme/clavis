@@ -407,6 +407,7 @@ func newTestController(t *testing.T, doer ai.HTTPDoer) (*AppController, *mockBri
 		ClipboardStore:  clipStore,
 		SecretStore:     secStore,
 		Bridge:          br,
+		AppProvider:     apps.NewMockAppProvider(),
 		HTTPDoer:        doer,
 		HerdrExecutor:   disabledHerdrExecutor{},
 		ClipboardWriter: func(string) {},
