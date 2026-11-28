@@ -33,6 +33,7 @@ type controllerSubStates struct {
 	clipboardTTLSync *clipboardTTLSyncState
 	promptContract   *promptContractState
 	templatesUI      *templatesUIState
+	syncUI           *syncUIState
 }
 
 // lifeCtx returns a context bound to the controller's lifetime. It is canceled
@@ -340,6 +341,18 @@ func (c *AppController) templatesUIStateFor() *templatesUIState {
 	return c.subStates.templatesUI
 }
 
+func (c *AppController) syncUIStateFor() *syncUIState {
+	if c == nil {
+		return newSyncUIState()
+	}
+	c.subStateMu.Lock()
+	defer c.subStateMu.Unlock()
+	if c.subStates.syncUI == nil {
+		c.subStates.syncUI = newSyncUIState()
+	}
+	return c.subStates.syncUI
+}
+
 // withClipboardTTLSync provides synchronized lazy access to the per-controller
 // clipboardTTLSyncState (staged for settings_clipboard.go migration).
 func (c *AppController) withClipboardTTLSync(fn func(*clipboardTTLSyncState)) {
@@ -469,5 +482,10 @@ func (c *AppController) closeSubStates() {
 		st.diagnostics = nil
 		st.overlayDraft = ""
 		st.mu.Unlock()
+	}
+
+	// The Sync page may be holding a recovery code that was never confirmed.
+	if st := subs.syncUI; st != nil {
+		st.wipeSecrets()
 	}
 }

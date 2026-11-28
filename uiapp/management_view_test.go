@@ -30,7 +30,7 @@ func TestManagementHubSettingsButtonsOpenExactTargetSections(t *testing.T) {
 		buttonLabel string
 		wantPage    string
 	}{
-		{"Sync Details -> About", "Sync Details", "about"},
+		{"Sync Details -> Sync", "Sync Details", "sync"},
 		{"Policy -> Clipboard", "Policy", "clipboard"},
 		{"Glossary -> Glossary", "Glossary", "glossary"},
 		{"Security -> Security", "Security", "security"},

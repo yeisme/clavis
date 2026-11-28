@@ -34,8 +34,8 @@ func TestSettingsRailSelectsEverySection(t *testing.T) {
 	tt.Frame()
 
 	pages := settingsPages()
-	if len(pages) != 14 {
-		t.Fatalf("settings exposes %d pages, want 14", len(pages))
+	if len(pages) != 15 {
+		t.Fatalf("settings exposes %d pages, want 15", len(pages))
 	}
 	// Guard the assertion below: if HasText matched anything, every check would
 	// pass vacuously.
@@ -145,8 +145,8 @@ func TestSettingsSidebarSearchPerSectionAccuracy(t *testing.T) {
 	if got := matchingKeys("vault"); len(got) != 1 || got[0] != "security" {
 		t.Fatalf("query 'vault' matched %v, want only [security]", got)
 	}
-	if got := matchingKeys("同步"); len(got) != 1 || got[0] != "about" {
-		t.Fatalf("query '同步' matched %v, want only [about]", got)
+	if got := matchingKeys("同步"); len(got) != 1 || got[0] != "sync" {
+		t.Fatalf("query '同步' matched %v, want only [sync]", got)
 	}
 	if got := matchingKeys("promptrepo"); len(got) != 1 || got[0] != "templates" {
 		t.Fatalf("query 'promptrepo' matched %v, want only [templates]", got)
@@ -193,7 +193,7 @@ func TestSettingsScreenshotShortcutQuickJumpAndAllSectionsRender(t *testing.T) {
 	}
 	i18n.SetLanguage(i18n.English)
 
-	// All 14 navigation pages (including Security & About) render cleanly at MinHeight (500) and default (640).
+	// All 15 navigation pages (including Security, Sync & About) render cleanly at MinHeight (500) and default (640).
 	for _, size := range [][2]int{{760, 500}, {960, 640}} {
 		for _, meta := range settingsPages() {
 			ctrl.setSettingsPage(meta.Key)

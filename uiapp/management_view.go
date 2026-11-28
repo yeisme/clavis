@@ -49,6 +49,7 @@ func (a *AppController) ensureManageSyncRefresh() {
 		ctx, cancel := context.WithTimeout(lifeCtx, 2*time.Second)
 		defer cancel()
 		snap, res, err := readSyncStatus(ctx)
+		snap = syncEffectiveSnapshot(snap)
 		if lifeCtx.Err() != nil {
 			st.mu.Lock()
 			st.snap.loading = false
@@ -205,7 +206,7 @@ func (a *AppController) renderManageSyncCard(c *ui.Context, theme *ui.Theme, st 
 		ui.Row(c).FillWidth().Gap(space6).AlignItems(ui.Center).Children(func() {
 			if ui.Button(c, pickLang(zh, "同步详情", "Sync Details")).Key("manage-sync-details").Clicked() {
 				a.CloseHubSurface()
-				a.OpenSettingsPage("about")
+				a.OpenSettingsPage("sync")
 			}
 		})
 	})

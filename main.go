@@ -186,6 +186,7 @@ type desktopApp struct {
 	learningWriter           *storage.LearningWriter
 	blocklistStore           *storage.UserBlocklistStore
 	syncStateStore           *internalsync.SQLiteStateStore
+	syncActions              *desktopSyncActions
 	clipStore                clipboard.Store
 	mediaStore               *clipboard.MediaStore
 	auditLog                 *automation.AuditLog
@@ -737,6 +738,13 @@ func (a *desktopApp) start() {
 	if syncStatusReader != nil {
 		controller.SetSyncStatusReader(syncStatusReader)
 	}
+	// Same directory as the status reader above, so the status card sees what
+	// the Sync page's actions change. Device keys live in the 0600 file store.
+	var syncActions *desktopSyncActions
+	if dataDir != "" {
+		syncActions = newDesktopSyncActions(dataDir, fileStore, defaultDesktopSyncDir(dataDir), nil)
+		controller.SetSyncActions(syncActions)
+	}
 
 	initW, initH := uiapp.PreferredCapsuleSize(engine.PhaseLeader, cfg.Main.Appearance)
 	surfaceSpec := func(height int, elevation int, blur mygo.Vibrancy, dismiss uiapp.SurfaceDismissPolicy, focusRestore uiapp.SurfaceFocusRestore) uiapp.SurfaceSpec {
@@ -1000,6 +1008,7 @@ func (a *desktopApp) start() {
 	a.learningWriter = learningWriter
 	a.blocklistStore = blocklistStore
 	a.syncStateStore = syncStateStore
+	a.syncActions = syncActions
 	a.clipStore = clipStore
 	a.mediaStore = mediaStore
 	a.auditLog = auditLog
@@ -3290,6 +3299,7 @@ func (a *desktopApp) shutdown() {
 		sqliteStore := a.sqliteStore
 		learningWriter := a.learningWriter
 		syncStateStore := a.syncStateStore
+		syncActions := a.syncActions
 		tray := a.tray
 		a.bridgeRunning = false
 		a.mu.Unlock()
@@ -3332,6 +3342,9 @@ func (a *desktopApp) shutdown() {
 		}
 		if sqliteStore != nil {
 			_ = sqliteStore.Close()
+		}
+		if syncActions != nil {
+			_ = syncActions.Close()
 		}
 		if syncStateStore != nil {
 			_ = syncStateStore.Close()

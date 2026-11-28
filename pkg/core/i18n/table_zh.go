@@ -1263,7 +1263,7 @@ var zhTable = map[string]string{
 	"settings.search.kw.permissions":                   "权限 辅助功能 输入监控 录屏 屏幕录制 系统设置",
 	"settings.search.kw.configs":                       "配置文件 目录 文件夹 打开 书签 快跳 校验 系统",
 	"settings.search.kw.security":                      "安全 密码 保险库 密钥 引用 审计 元数据 系统",
-	"settings.search.kw.about":                         "关于 版本 同步 账号 设备 云端 本地 诊断",
+	"settings.search.kw.about":                         "关于 版本 本地 诊断",
 	"engine.file.open":                                 "打开",
 	"engine.file.reveal":                               "在访达中显示",
 	"engine.file.copy_path":                            "复制路径",

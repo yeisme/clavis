@@ -43,6 +43,10 @@ var i18nMigratedZeroToleranceFiles = []string{
 	"selection_bar_view.go",
 	"settings_clipboard.go",
 	"settings_security.go",
+	"settings_sync.go",
+	"settings_sync_conflicts.go",
+	"settings_sync_setup.go",
+	"controller_sync.go",
 	"stats_view.go",
 }
 
@@ -80,7 +84,6 @@ var i18nDebtBaseline = map[string]i18nFileDebt{
 	"settings_editors.go":      {pickLangCalls: 2, rawChineseLiterals: 2},
 	"settings_input_engine.go": {pickLangCalls: 21, rawChineseLiterals: 21},
 	"settings_rows.go":         {pickLangCalls: 0, rawChineseLiterals: 7},
-	"settings_sync.go":         {pickLangCalls: 24, rawChineseLiterals: 24},
 	"settings_view.go":         {pickLangCalls: 4, rawChineseLiterals: 22},
 	"tab_registry.go":          {pickLangCalls: 0, rawChineseLiterals: 2},
 	"vault_assets_view.go":     {pickLangCalls: 22, rawChineseLiterals: 22},

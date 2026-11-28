@@ -40,6 +40,10 @@ const uiStateSaveDelay = 500 * time.Millisecond
 type persistedUIState struct {
 	PreviewListPercent     float32 `json:"previewListPercent,omitempty"`
 	ClipboardSplitReversed bool    `json:"clipboardSplitReversed,omitempty"`
+	// SyncRecoveryUnsaved is set when a sync recovery code has been shown and not yet
+	// confirmed as saved. Unlike the dividers it is not cosmetic: see
+	// AppController.syncRecoveryUnsaved.
+	SyncRecoveryUnsaved bool `json:"syncRecoveryUnsaved,omitempty"`
 }
 
 type uiPersistState struct {

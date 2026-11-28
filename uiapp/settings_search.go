@@ -104,6 +104,8 @@ func settingsPageKeywords(pageKey string) string {
 		return i18n.Bilingual("settings.search.kw.configs") + " " + i18n.Bilingual("settings.section.configs")
 	case "security":
 		return i18n.Bilingual("settings.search.kw.security") + " " + i18n.Bilingual("settings.section.security")
+	case "sync":
+		return i18n.Bilingual("settings.search.kw.sync") + " " + i18n.Bilingual("settings.section.sync")
 	case "about":
 		return i18n.Bilingual("settings.search.kw.about") + " " + i18n.Bilingual("settings.section.about")
 	default:

@@ -278,6 +278,8 @@ func (a *AppController) renderSettingsSection(
 		a.renderSettingsAppearanceSection(c, theme, cfg)
 	case "security":
 		a.renderSettingsSecuritySection(c, theme)
+	case "sync":
+		a.renderSettingsSyncSection(c, theme)
 	case "about":
 		a.renderSettingsAboutSection(c, theme)
 	case "ai":
@@ -305,7 +307,6 @@ func (a *AppController) renderSettingsAboutSection(c *ui.Context, theme *ui.Them
 	settingsSourceCard(c, theme, i18n.T("settings.section.about"), "[about]", func() {
 		settingsHint(c, theme, i18n.T("settings.section.about.hint"))
 	})
-	a.renderSyncStatusCard(c, theme)
 }
 
 // renderSettingsGeneralSection draws the interactive trigger editors.

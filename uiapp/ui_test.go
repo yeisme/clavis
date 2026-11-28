@@ -788,8 +788,8 @@ func TestSettingsView_AllFourTabsKeychainAndValidationErrors(t *testing.T) {
 	_ = secStore.DeleteKey(ctrl.Config().Main.AI.KeychainAccount)
 	ctrl.APIKeyStatus()
 
-	if len(settingsPages()) != 14 {
-		t.Fatalf("settingsPages() len = %d, want 14", len(settingsPages()))
+	if len(settingsPages()) != 15 {
+		t.Fatalf("settingsPages() len = %d, want 15", len(settingsPages()))
 	}
 
 	tt := ui.NewTester(ctrl.SettingsView, 760, 560)

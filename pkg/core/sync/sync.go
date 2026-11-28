@@ -148,6 +148,76 @@ func (p SyncPlan) AllowedClasses() []DataClass {
 	}
 	return out
 }
+
+// SyncPlanFromAllowedClasses builds a plan from the user-visible allowlist.
+// The returned plan is canonicalized through AllowedClasses, so callers can
+// persist the list without relying on map or input ordering. Passwords and
+// key-manager data remain hard-forbidden even when supplied by a caller.
+func SyncPlanFromAllowedClasses(classes []DataClass) (SyncPlan, error) {
+	var plan SyncPlan
+	seen := make(map[DataClass]struct{}, len(classes))
+	for _, class := range classes {
+		if _, ok := seen[class]; ok {
+			continue
+		}
+		seen[class] = struct{}{}
+		switch class {
+		case InputMethod:
+			plan.InputMethod = true
+		case LearningData:
+			plan.LearningData = true
+		case ClipboardText:
+			plan.ClipboardText = true
+		case Media:
+			plan.Media = true
+		case ApplicationCtx:
+			plan.ApplicationCtx = true
+		case Templates:
+			plan.Templates = true
+		case Snippets:
+			plan.Snippets = true
+		case Glossary:
+			plan.Glossary = true
+		case ConfigBaseline:
+			plan.ConfigBaseline = true
+		case SensitiveVault:
+			plan.SensitiveVault = true
+		case Passwords, KeyManager:
+			return SyncPlan{}, ErrClassForbidden
+		case "":
+			return SyncPlan{}, fmt.Errorf("%w: empty data class", ErrClassNotAllowed)
+		default:
+			return SyncPlan{}, fmt.Errorf("%w: %s", ErrClassNotAllowed, class)
+		}
+	}
+	return plan, nil
+}
+
+// WithClassEnabled returns a copy of the plan with one data class changed.
+// It is the single place where GUI allowlist toggles are mapped to plan
+// fields, keeping the hard-forbidden classes impossible to enable.
+func (p SyncPlan) WithClassEnabled(class DataClass, enabled bool) (SyncPlan, error) {
+	if class == Passwords || class == KeyManager {
+		return p, ErrClassForbidden
+	}
+	switch class {
+	case InputMethod, LearningData, ClipboardText, Media, ApplicationCtx, Templates, Snippets, Glossary, ConfigBaseline, SensitiveVault:
+	default:
+		return p, fmt.Errorf("%w: %s", ErrClassNotAllowed, class)
+	}
+	if !enabled {
+		classes := p.AllowedClasses()
+		filtered := classes[:0]
+		for _, current := range classes {
+			if current != class {
+				filtered = append(filtered, current)
+			}
+		}
+		return SyncPlanFromAllowedClasses(filtered)
+	}
+	classes := append(p.AllowedClasses(), class)
+	return SyncPlanFromAllowedClasses(classes)
+}
 func (p SyncPlan) allows(c DataClass) bool {
 	switch c {
 	case InputMethod:
@@ -1816,6 +1886,13 @@ func (c *Client) Conflicts() []ConflictEntry {
 	return out
 }
 
+// ListConflicts returns a deep copy of the current local conflict list. The
+// payloads are available to a conflict-resolution surface, while the copy
+// prevents callers from mutating client state or sharing backing arrays.
+func (c *Client) ListConflicts() []ConflictEntry {
+	return c.Conflicts()
+}
+
 // StageLocalEdit records an uncommitted local change on object so a subsequent
 // PullObjects detects true concurrent divergence instead of overwriting it.
 func (c *Client) StageLocalEdit(class DataClass, object string, payload []byte) error {
@@ -2198,6 +2275,18 @@ func (c *Client) ConfigurePlan(p SyncPlan) error {
 	c.mu.Lock()
 	c.plan = p
 	c.mu.Unlock()
+	return nil
+}
+
+// SetClassEnabled changes one allowlist entry atomically in the client.
+func (c *Client) SetClassEnabled(class DataClass, enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next, err := c.plan.WithClassEnabled(class, enabled)
+	if err != nil {
+		return err
+	}
+	c.plan = next
 	return nil
 }
 func (c *Client) Plan() SyncPlan { c.mu.Lock(); defer c.mu.Unlock(); return c.plan }

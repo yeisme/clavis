@@ -48,6 +48,7 @@ func settingsPages() []settingsPageMeta {
 		{Key: "permissions", Group: "system", Label: i18n.T("settings.section.permissions"), Icon: "gearshape", Hint: i18n.T("settings.section.permissions.hint")},
 		{Key: "configs", Group: "system", Label: i18n.T("settings.section.configs"), Icon: "folder", Hint: i18n.T("settings.section.configs.hint")},
 		{Key: "security", Group: "system", Label: i18n.T("settings.section.security"), Icon: "lock.rotation", Hint: i18n.T("settings.section.security.hint")},
+		{Key: "sync", Group: "system", Label: i18n.T("settings.section.sync"), Icon: "arrow.triangle.2.circlepath", Hint: i18n.T("settings.section.sync.hint")},
 		{Key: "about", Group: "about", Label: i18n.T("settings.section.about"), Icon: "info.circle", Hint: i18n.T("settings.section.about.hint")},
 	}
 }
