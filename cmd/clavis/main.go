@@ -470,12 +470,16 @@ func runSyncDir(stdout, _ io.Writer, configDir string, jsonOutput bool, args []s
 	}
 
 	keyStore := secrets.NewFileStore(secrets.DefaultKeysPath(configDir))
+	syncKeyStore := secrets.NewSyncKeyStore(configDir)
+	if err := secrets.MigrateSyncSecrets(keyStore, syncKeyStore); err != nil {
+		return &cliExitError{code: exitCodeTransport, err: fmt.Errorf("sync run: migrate sync keystore: %w", err)}
+	}
 	tx, err := internalsync.OpenDirTransport(ctx, internalsync.DirTransportOptions{
 		SyncDir:     dir,
 		PrivateDir:  configDir,
 		AccountID:   meta.AccountID,
 		DeviceID:    meta.DeviceID,
-		SecretStore: keyStore,
+		SecretStore: syncKeyStore,
 	})
 	if err != nil {
 		return &cliExitError{code: exitCodeTransport, err: fmt.Errorf("sync run: open dir transport: %w", err)}

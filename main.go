@@ -556,6 +556,13 @@ func (a *desktopApp) start() {
 	keychainStore := secrets.NewMyGoSecretsStore(keychainService)
 	fileStore := secrets.NewFileStore(secrets.DefaultKeysPath(cfgDir))
 	secretStore := &secrets.LayeredStore{File: fileStore, Keychain: keychainStore}
+	syncKeyStore := secrets.NewSyncKeyStore(cfgDir)
+	if err := secrets.MigrateSyncSecrets(fileStore, syncKeyStore); err != nil {
+		fmt.Fprintf(os.Stderr, "Clavis sync keystore migration failed: %v\n", err)
+		cancel()
+		mygo.App.Quit()
+		return
+	}
 	// Keychain fallback stays off: the key now lives in the 0600 file, and reading the
 	// keychain from the AI path is exactly what raised an authorisation dialog on every
 	// keystroke after this app was rebuilt. Migration was done once by hand.
@@ -733,10 +740,11 @@ func (a *desktopApp) start() {
 		controller.SetSyncStatusReader(syncStatusReader)
 	}
 	// Same directory as the status reader above, so the status card sees what
-	// the Sync page's actions change. Device keys live in the 0600 file store.
+	// the Sync page's actions change. Device keys live in the independent
+	// encrypted sync keystore.
 	var syncActions *desktopSyncActions
 	if dataDir != "" && cfg.Main.Experimental.SyncGUI {
-		syncActions = newDesktopSyncActions(dataDir, fileStore, defaultDesktopSyncDir(dataDir), nil)
+		syncActions = newDesktopSyncActions(dataDir, syncKeyStore, defaultDesktopSyncDir(dataDir), nil)
 		controller.SetSyncActions(syncActions)
 	}
 

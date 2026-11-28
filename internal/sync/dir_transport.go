@@ -197,12 +197,28 @@ func OpenDirTransport(ctx context.Context, opts DirTransportOptions) (*DirTransp
 	if err != nil {
 		return nil, err
 	}
-	if err := requireSafeDir(absSyncDir); err != nil {
-		return nil, fmt.Errorf("sync: unsafe sync dir: %w", err)
-	}
 	absPrivateDir, err := filepath.Abs(opts.PrivateDir)
 	if err != nil {
 		return nil, err
+	}
+	privateMissing := false
+	if _, statErr := os.Lstat(absPrivateDir); statErr != nil {
+		privateMissing = errors.Is(statErr, os.ErrNotExist)
+		if !privateMissing {
+			return nil, fmt.Errorf("sync: private dir: %w", statErr)
+		}
+	}
+	if err := requireSafeDir(absSyncDir); err != nil {
+		// A first-time setup may create the user-selected root while its private
+		// store is also new. Once private state exists, a missing root is a
+		// reopen error and must not be recreated silently.
+		if privateMissing && errors.Is(err, os.ErrNotExist) {
+			if mkdirErr := os.MkdirAll(absSyncDir, 0o700); mkdirErr != nil {
+				return nil, fmt.Errorf("sync: create sync dir: %w", mkdirErr)
+			}
+		} else {
+			return nil, fmt.Errorf("sync: unsafe sync dir: %w", err)
+		}
 	}
 	if err := os.MkdirAll(absPrivateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("sync: create private dir: %w", err)
