@@ -1,6 +1,6 @@
 # Clavis
 
-Clavis is a keyboard-first, non-activating floating **Capsule** launcher for macOS, built with **Go + MyGo v0.9.0** (`mygo/ui`, `plugins/glass`, `plugins/sfsymbols`, `plugins/sqlite`, and `plugins/permissionflow`). It unifies a mnemonic Leader key tree, fuzzy 6-tab Omnibox search + 2 operational Hub overlays, a multi-protocol AI Workbench with Vision OCR, bilingual translation & inline continuation, region capture & Retina vector annotation, an AES-256-GCM Security Vault, a Herdr Agent control plane, an opt-in local second-IME Chinese input engine, context-aware IME switching, tap-hold keymap remapping, inline snippet expansion, domain-glossary normalization, SQLite FTS5 media clipboard history, and window management. The release scope and unverified capabilities are recorded in [`docs/design/scope-1.0.md`](docs/design/scope-1.0.md).
+Clavis is a keyboard-first, non-activating floating **Capsule** launcher for macOS, built with **Go + MyGo v0.9.0**. It unifies a mnemonic Leader key tree, fuzzy 6-tab Omnibox search + 2 operational Hub overlays, a multi-protocol AI Workbench with Vision OCR, bilingual translation and inline continuation, region capture and Retina vector annotation, an AES-256-GCM Security Vault, a Herdr 0.9.5 control plane and ⌘8 Console, an opt-in local second-IME Chinese input engine, context-aware IME switching, tap-hold keymap remapping, inline snippet expansion, domain-glossary normalization, SQLite FTS5 clipboard/media history with App Schema v6 Capture Asset Library (Pocket/View/Board and offline OCR), and window management. See docs/design/scope-1.0.md for release scope and docs/verification/release-1.0-signoff.md for the current sign-off record.
 
 ## 输入法定位（第二输入法）
 
@@ -11,12 +11,12 @@ Clavis 输入法工作在「系统输入法为英文」的前提下。中文由 
 | Area | Capabilities |
 | --- | --- |
 | **Leader Key Tree** | Modifier double-tap activation (`right_option` / `right_command`), recursive mnemonic key groups, `/` instant jump to clean Omnibox search, smart temporary ASCII IME lock (`lock_ascii_on_leader`) with immediate IME restoration on exit or Omnibox downgrade |
-| **6-Tab Omnibox & 2 Hub Overlays** | Tabbed search across **Actions**, **Clipboard**, **Snippets**, **AI**, **Glossary**, and **Agent** (`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6`, `Tab` / `Shift+Tab`), plus **`⌘7` Stats** (AI usage, clipboard metrics, lexicon hits/top words, agent health) and **`⌘8` Manage** (local sync status, Media/Clipboard, Terminal/Agent, Lexicon, AI/Vision, Vault & QuickJump status). The former Assets surface is not part of the 1.0 product scope. Zero-dependency **Mandarin Pinyin & initialism search** (`weixin` / `wx` / polyphones / `lv`→`绿`), full-width prefix normalization, quick-routing (`>`, `;`, `@` / `cb `, `?`, `:`, `=`, `/`, `#`), direct row execution (`⌥1`–`⌥9`), primary (`↵`) & secondary (`⌘↵`) dual actions, `⌘K` contextual Action Menu, and toggleable **Split Preview Pane** (`⌘I`) |
+| **6-Tab Omnibox & 2 Hub Overlays** | Tabbed search across **Actions**, **Clipboard**, **Snippets**, **AI**, **Glossary**, and **Agent** (`⌘1`–`⌘6` / `Ctrl+1`–`Ctrl+6`, `Tab` / `Shift+Tab`), plus **`⌘7` Stats** and **`⌘8` Manage/Console** with local sync status, Media/Clipboard, Terminal/Agent, Lexicon, AI/Vision, Vault, QuickJump and live Herdr diagnostics. Capture assets use existing clipboard/asset surfaces and do not add a separate `⌘9` hub. Zero-dependency Pinyin/initialism search, full-width prefix normalization, quick-routing, direct row execution, primary/secondary actions, `⌘K` Action Menu, and `⌘I` Split Preview Pane |
 | **AI Workbench, OCR, Translate & Continuation** | 5-state AI Interaction Center (`pending` / `running` / `awaiting_human` / `done` / `failed`) with truthful 3-step log, blocking diff-approval gate, and multi-line `@context` / `/command` Input Composer (IME-composition-safe, 30-entry history). Multi-protocol `[[ai.profiles]]` (`openai_compatible` DeepSeek/Ollama, `anthropic` Claude, `gemini` Gemini) with `⌘⇧M` profile switching, multimodal Vision OCR (`PrepareOCRImage` 2048px scaling, Plain Text / Markdown Table), bilingual Translate (`tr` / `fy` / `翻译` with auto script detection + `ZH → EN` / `EN → ZH` bar), explicit AI Continuation (rune-safe 200-char tail, 5s Backspace undo), floating Selection Bar, Secure Input blocking, auto-attached secret scrubbing, and asynchronous SQLite token usage telemetry (`ai_usage`) |
 | **Region Capture & Vector Annotate** | Interactive region & full-screen capture on macOS (`screencapture`) and Linux (`grim+slurp` / `scrot` / `import`) paired with a standalone Retina vector annotator (**Rect**, **Arrow**, **Mosaic**, **Text** with system CJK + `goregular` fallback, 5 swatches, S/M/L stroke, Undo/Redo). Windows currently has full-screen capture code but no real-machine parity sign-off. Flattens lossless PNGs to clipboard + content-addressed `MediaStore` with self-write dedup, saves to `~/Pictures/Clavis`, or hands off directly to **AI OCR** / **Ask AI** |
 | **Security Vault (`vault_secrets.enc`)** | AES-256-GCM encrypted secret store isolated from `ai-keys.toml` (32-byte master key in OS Keychain with `0600` `vault.key` fallback), metadata-only `SecretRef` / `CopyReceipt` contracts, agent-forbidden plaintext read boundary, user-only TTL clipboard copy with pasteboard ownership verification on expiry, and revoke-time ciphertext deletion |
-| **Herdr Agent Control Plane & QuickJump** | Local multi-source discovery across **DSH** JSON/JSONL, **Codex** `state_5.sqlite` (strictly `mode=ro`, preserving WAL visibility), **Claude** JSONL, and live **Herdr** workspaces/panes; ANSI-stripped, secret-redacted terminal output preview; per-session isolated gated controls (workspace/pane focus, rename, 6-CLI allowlist start `claude`/`codex`/`pi`/`agy`/`gemini`/`opencode`, two-step confirmed `SendPrompt` with unified secret & option-injection blocking, non-retryable `StateUnknown` contract, idle completion watch); `#` QuickJump bookmarks (`quickjump.toml`) and `pkg/core/terminal` Resolver fallback |
-| **Clipboard History & Media Store** | SQLite + FTS5 persistence (`plugins/sqlite`) with COW capsule state & 120Hz-budget row/preview caching, 6-category media search, content-addressed `MediaStore` blobs + 256px thumbnails with 512 MiB quota GC, privacy filters (concealed types, password-manager processes, excluded bundle IDs), pin (`⌘P`) and delete (`⌘⌫`) |
+| **Herdr Agent Control Plane & QuickJump** | Local DSH/Codex/Claude discovery plus live **Herdr 0.9.5** workspaces and panes. The `⌘8` Console exposes status, tasks, agents and maintenance diagnostics with gated focus/rename/send/wait controls, secret-redacted output, StateUnknown handling and terminal fallback. `#` QuickJump remains available |
+| **Clipboard, Capture Asset Library & Media Store** | App Schema v6 SQLite + FTS5 clipboard/assets, COW capsule state, 120Hz row/preview caching, Pocket/Grid/Masonry/List/Canvas/Board views, OCR status/FTS and offline Vision OCR queue, content-addressed MediaStore, quota GC, privacy filters, pin and delete |
 | **Own Input Engine, Smart IME & Floating Pill** | Opt-in Pinyin/Shuangpin second-IME engine with embedded + hot-reloaded user `.clvdict` dictionaries, bigram prefix matching, user lexicon learning & blocklist; context-aware `ime-rules.toml` switching (`url_pattern`, `title_pattern`, `bundle_id`, `process_name`) with `switch_delay_ms` anti-race re-verification and cursor-side `"中 / EN / LAYER"` floating micro-pill (`IMEPillView`). It is not a replacement for the system input method and is not enabled by default. |
 | **Keymap Tap-Hold & Nav Layer** | Configurable `[[keymap.remaps]]` tap-vs-hold engine (e.g., tap `caps_lock` → `escape`, hold `caps_lock` → `nav` or `hyper`) with Vim-style `h/j/k/l` → Arrow keys, `u/d` → PageUp/PageDown, `0/4` → Home/End, live hold-layer floating pill feedback, and runtime hot-reload |
 | **Visual Configuration Center & Onboarding** | Native `ui.Sidebar` Settings Center (General & Triggers, IME & Keymap, Input Engine, Leader Tree, Snippets, Glossary & Clipboard, AI & Keychain, Security Vault, Sync, Permissions & Diagnostics, Configs) backed by atomic TOML persistence with SHA-256 self-write loop suppression; first-run onboarding guide (`onboarding.json`) with live permission drag-in (`plugins/permissionflow`) |
@@ -37,7 +37,7 @@ clavis/
 ├── cmd/
 │   ├── clavis/             # CLI companion entrypoint
 │   └── clavis-dictgen/     # Rime/custom lexicon compiler for *.clvdict dictionaries
-├── uiapp/                  # Native MyGo UI & AppController (Capsule, Hubs ⌘7–⌘8, AI Center, Composer, Annotate, OCR/Translate, Agent Controls, Settings)
+├── uiapp/                  # Native MyGo UI & AppController (Capsule, Hubs/Console ⌘7–⌘8, AI Center, Composer, Annotate, OCR/Translate, Asset Library, Agent Controls, Settings)
 ├── internal/
 │   ├── agentsession/       # Platform Codex state_5.sqlite read-only SQLite adapter (mode=ro, WAL-safe)
 │   ├── apps/               # Installed application discovery & Retina icon cache
@@ -45,7 +45,7 @@ clavis/
 │   ├── capture/            # Platform screenshot capture (macOS screencapture, Linux grim/slurp/scrot, Windows GDI)
 │   ├── daemon/             # Resident daemon lifecycle and wiring
 │   ├── secrets/            # AES-256-GCM EncryptedVaultStore (vault_secrets.enc), FileStore (ai-keys.toml), LayeredStore & OS Keychain
-│   ├── storage/            # Local SQLite + FTS5 clipboard, learning, AI usage telemetry & sync stores
+│   ├── storage/            # App Schema v6 SQLite + FTS5 clipboard/assets, Pocket/Board, offline OCR, learning and sync stores
 │   ├── sync/               # Sync watermark & recovery persistence
 │   ├── watcher/            # Debounced TOML config & .clvdict dictionary hot-reloaders
 │   └── mcp/, plugins/, skills/  # MCP client (Phase 4) and frozen extension packages (see docs/ROADMAP.md D2)
@@ -112,6 +112,16 @@ go run . --smoke-check
 
 # Read-only diagnostic report (config, input engine probe, permissions, AI key source)
 go run . --self-check
+
+# Deterministic provider contract smoke (text, Vision, missing key, timeout, no Herdr)
+scripts/provider-smoke.sh offline
+
+# Real OpenAI-compatible text + Vision smoke, after the offline negative paths
+CLAVIS_PROVIDER_BASE_URL=... CLAVIS_PROVIDER_API_KEY=... CLAVIS_PROVIDER_MODEL=... \
+  scripts/provider-smoke.sh real
+
+# Legacy App DB v0/v1/v2 -> v6, WAL/backup and failpoint rollback drill
+scripts/migration-drill.sh
 ```
 
 ### Cross-Platform Packaging (`mygo build`)

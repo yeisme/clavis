@@ -1,6 +1,6 @@
 # Clavis 推进路线（Single Source of Truth）
 
-> **权威基线**：`main` `6c6e1aa`（2026-11-27，推进 Wave 1–6 macOS 主力产品化闭环）
+> **权威基线**：`main` `a73155a`（2026-11-29，Wave 7 五条分支统一合入后的签收基线）
 >
 > **状态口径**：本文件是 Clavis 全仓唯一的推进路线与阶段状态真源。历史规划与专项设计见 §5 文档索引；任何旧文档与本文件冲突时，以本文件与当前代码为准。
 
@@ -8,11 +8,11 @@
 
 ## 0. 一句话结论与 1.x 完成口径
 
-Clavis 1.0 的范围是 **macOS 主力稳定版**。承诺面包含 Launcher、剪贴板、Security Vault、QuickJump、截图标注、已配置 profile 的 AI/OCR，以及带安全降级的 Herdr 控制面；输入法保持 opt-in second-IME。**Wave 1（CI/CD 护栏 + 本地稳定签名升级流）与 Wave 2（移除 `⌘9 Assets Hub`、默认 `liquid_glass`、现代 macOS 图标、文档真源统一）已优先推进**，后续按 Wave 3（Maccy 剪贴板 4 阶段重构）→ Wave 4（设置中心与浮层 29 项 UX 契约清零）→ Wave 5（Spotlight 文件搜索 + 首启 + 自运维诊断/备份/卸载）→ Wave 6（稳定签名包 + 真实 provider smoke + macOS A1–A16 真机签收）闭环。Windows parity（CI `continue-on-error` 保留可移植信号）、用户同步闭环（坚持 D1 共享目录密文同步）、P5 元数据层、Magpie 专页、ACP、独立 Assets Hub 和公开分发/自动更新链路不属于 1.0 承诺。详见 [`docs/design/scope-1.0.md`](design/scope-1.0.md)。
+Clavis 1.0 的范围是 **macOS 主力稳定版**。承诺面包含 Launcher、剪贴板、Security Vault、QuickJump、截图标注、已配置 profile 的 AI/OCR，以及带安全降级的 Herdr 控制面；输入法保持 opt-in second-IME。Wave 1–6 的产品化与 CI/打包基础已经合入，Wave 7 在当前基线收口了 Herdr 0.9.5 Console、Settings sync foundation、Capture Asset Library（Pocket/View/Board）和离线 OCR，并补齐了本地 provider/migration 验收入口。Windows parity（CI 保留可移植信号）、多设备同步的用户闭环、P5 元数据层、Magpie 专页、ACP、独立 Assets Hub 和公开分发/自动更新链路不属于 1.0 承诺。详见 [docs/design/scope-1.0.md](design/scope-1.0.md)。
 
 | 里程碑 | 状态 | 目标定义 | 验收门槛 |
 | --- | --- | --- | --- |
-| **1.0 自用稳定版** | 🔴 范围已冻结，验收阻断 | macOS 日常主力启动器、剪贴板、Vault、QuickJump、截图/OCR/AI 基础流和安全降级的 Herdr 控制面 | race 连续通过、权限引导完成、A1–A16 GUI 实测、真实 provider smoke、签名包安装验收 |
+| **1.0 自用稳定版** | 🔴 范围已冻结，机械门禁通过，人工与真实服务验收阻断 | macOS 日常主力启动器、剪贴板、Vault、QuickJump、截图/OCR/AI 基础流、Capture Asset Library 和安全降级的 Herdr Console | `make ci-pr`、离线 provider/migration smoke 已通过；仍需 A1–A16 GUI、真实文本/Vision provider、权限和签名包安装验收 |
 | **1.1 跨设备与模板完善** | ⏳ 上线后补 | 用户同步初始化/配对/恢复码/冲突 UI、模板 catalog 和跨设备 E2E | 双目录/双设备端到端验证，Settings 不再只是只读状态 |
 | **1.2 工程与双平台收口** | ⏳ 延后 | Windows 真机 parity、跨平台硬件签收、可复现签名分发 | Windows 实机手测签收和平台包安装验收 |
 
@@ -84,6 +84,27 @@ Clavis 1.0 的范围是 **macOS 主力稳定版**。承诺面包含 Launcher、�
 | `CLV-P4-1` | 🔄 In Progress（代码推进中；⏳ 待 Windows 真机签收） | Windows Parity 收口与桥接测试：补齐 `internal/bridge/*_windows_test.go`、`internal/capture` 区域框选、交叉编译门禁与诊断能力对账（参见 `docs/windows-parity-audit.md`）；**真实 Windows 硬件手测签收待机主完成** |
 | `CLV-P4-2` | ✅ Completed（Wave 4 `clv/p4-ci-packaging`） | GitHub Actions 跨平台 CI（`.github/workflows/ci.yml`：三平台 `go vet`、`go test -race`、Windows 测试交叉编译、`--smoke-check` / `--self-check` / `clavis sync plan`）、`version.go` `-ldflags -X` 注入与单测、`scripts/package.sh` / `package-all.sh` / `version.sh` / `device-beat.sh` / `device-beat.ps1` 加固（含多平台 `clavis-cli` 打包、Linux `.tar.gz` 与 `.sha256` 清单）（D3） |
 | `CLV-P4-3` | 🔄 可选扩展，非 1.0 | `NotificationStore`、本地模型 C1 路由和 MCP stdio 继续保持隔离。Magpie 专页、ACP 和通用多步 Agent 编排不进入路线。 |
+
+### Wave 7（CLV-W7）：统一基线后的签收收口 — **Merged, sign-off pending**
+
+| 合入提交 | 当前事实 | 1.0 口径 |
+| --- | --- | --- |
+| e5dbfc6 | Windows bridge/hook/capture parity helpers and portability tests | 保留三平台 vet/build/test 信号；Windows 真机仍不计入 1.0 ready |
+| ed619e0 | Release QA race/fixture/self-check hardening | 已进入当前门禁；真实桌面权限和 A1–A16 仍需人工签收 |
+| 7f8abbc | Settings sync foundation、独立 sync keystore、DirTransport 和受控 GUI 流程 | 基础层可用；初始化/配对/恢复码/冲突的跨设备 E2E 仍归 1.1 |
+| 0f761c7 | Herdr 0.9.5 grammar、Console（含 ⌘8）、受控 focus/rename/send/wait 和实时诊断 | 作为 macOS 1.0 控制面，Herdr binary 仍可缺省并安全降级 |
+| a73155a | App Schema v6、Capture Asset Library 的 Pocket/View/Board、OCR FTS 和离线 OCR 队列 | 资产元数据和本地关系能力合入；不新增独立 ⌘9 Assets Hub 承诺 |
+
+当前机械证据入口如下，所有输出都应绑定待签收的候选 SHA：
+
+```bash
+make ci-pr
+scripts/provider-smoke.sh offline
+scripts/provider-smoke.sh real   # 需要维护者提供非生产文本/Vision 凭据
+scripts/migration-drill.sh
+```
+
+make ci-pr 已包含 uiapp、internal/watcher race、三平台 vet/build、全量测试和隔离 --smoke-check / --self-check / clavis sync plan。real provider、桌面权限、A1–A16 与 make setup-signing && make install-local 属于真实环境签收，不由离线命令代替。
 
 #### 硬件与人工签收待办（Pending Owner Hardware Verification）
 
