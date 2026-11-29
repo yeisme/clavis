@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yeisme/clavis/internal/vision"
@@ -18,6 +19,18 @@ import (
 type AssetOCRIndexer struct {
 	assets *CaptureAssetStore
 	pool   *runtimecoord.WorkPool
+}
+
+var assetOCRQueueDepth atomic.Int64
+
+// AssetOCRQueueDepth reports queued or running offline asset OCR jobs across
+// indexers. It is a process metric only and contains no asset content.
+func AssetOCRQueueDepth() int {
+	depth := assetOCRQueueDepth.Load()
+	if depth < 0 {
+		return 0
+	}
+	return int(depth)
 }
 
 func NewAssetOCRIndexer(assets *CaptureAssetStore, pool *runtimecoord.WorkPool) *AssetOCRIndexer {
@@ -61,9 +74,17 @@ func (i *AssetOCRIndexer) Enqueue(ctx context.Context, assetID, filePath string)
 	if err := i.assets.UpdateOCR(ctx, assetID, "", "pending", "", time.Now().UTC()); err != nil {
 		return nil, err
 	}
-	return i.pool.SubmitLatest(ctx, runtimecoord.LaneBackground, "asset-ocr:"+assetID, func(runCtx context.Context) error {
+	assetOCRQueueDepth.Add(1)
+	internalDone := i.pool.SubmitLatest(ctx, runtimecoord.LaneBackground, "asset-ocr:"+assetID, func(runCtx context.Context) error {
 		return i.run(runCtx, assetID, filePath)
-	}), nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		err := <-internalDone
+		assetOCRQueueDepth.Add(-1)
+		done <- err
+	}()
+	return done, nil
 }
 
 func (i *AssetOCRIndexer) run(ctx context.Context, assetID, filePath string) error {
@@ -74,6 +95,11 @@ func (i *AssetOCRIndexer) run(ctx context.Context, assetID, filePath string) err
 	if err != nil {
 		_ = i.assets.UpdateOCR(ctx, assetID, "", "failed", "", time.Now().UTC())
 		return fmt.Errorf("read asset for OCR: %w", err)
+	}
+	// Color extraction is offline metadata work and follows the same protected
+	// path gate as OCR. A failure does not make otherwise valid OCR unavailable.
+	if i.assets != nil && i.assets.pool != nil {
+		_, _ = NewAssetLibraryStore(i.assets.pool).IndexDominantColor(ctx, assetID, filePath)
 	}
 	result, err := vision.RecognizeText(ctx, data)
 	if err != nil {

@@ -86,6 +86,7 @@ type ConsoleSnapshot struct {
 	SlowSQL        []storage.SlowQueryRecord
 	Caches         map[string]ByteLRUStats
 	CaptureStats   *storage.CaptureAssetStats
+	AssetMetrics   AssetBoardPerformance
 	RecentAssets   []storage.CaptureAsset
 	ActiveOps      int
 	Recorder       capture.RecorderStatus
@@ -300,6 +301,7 @@ func (c *AppController) ConsoleSnapshot() ConsoleSnapshot {
 	c.console.mu.Unlock()
 
 	snap.Caches = c.CacheStats()
+	snap.AssetMetrics = c.AssetBoardPerformance()
 	snap.ActiveOps = c.ActiveOperations()
 	snap.Recorder = c.RecorderStatus()
 	snap.Timer = c.ActiveTimerSnapshot()
@@ -975,6 +977,7 @@ func consoleColumns(c *ui.Context) int {
 func (a *AppController) renderConsoleOverviewTab(c *ui.Context, theme *ui.Theme, snap ConsoleSnapshot) {
 	ui.Grid(c).Columns(consoleColumns(c)).Gap(space10).FillWidth().Children(func() {
 		a.renderConsoleHealthCard(c, theme, snap)
+		a.renderConsoleAssetMetricsCard(c, theme, snap)
 
 		renderHubMetricCard(c, theme, "console-card-quick-ops", "sparkles", i18n.T("console.section.quick_ops"), "", nil, func() {
 			renderConsoleButtonRow(c, func() {
@@ -986,6 +989,25 @@ func (a *AppController) renderConsoleOverviewTab(c *ui.Context, theme *ui.Theme,
 				consoleActionButton(c, snap, "console-ov-unghost", "unghost_pins", i18n.T("console.action.unghost_pins"), func() { a.dispatchConsoleActionAsync("unghost_pins", false) })
 			})
 		})
+	})
+}
+
+// renderConsoleAssetMetricsCard exposes the lightweight asset pipeline's
+// production budgets in Cmd+8 without crossing the Vault boundary.
+func (a *AppController) renderConsoleAssetMetricsCard(c *ui.Context, theme *ui.Theme, snap ConsoleSnapshot) {
+	m := snap.AssetMetrics
+	renderHubMetricCard(c, theme, "console-card-assets", "photo.on.rectangle", i18n.T("console.section.assets_performance"), "", nil, func() {
+		ui.Row(c).FillWidth().Wrap().Gap(space6).Children(func() {
+			kitStatusPill(c, theme, i18n.Tf("console.assets.visible", m.VisibleNodes, m.TotalNodes), chipNeutral)
+			kitStatusPill(c, theme, i18n.Tf("console.assets.frame_budget", formatConsoleMicros(float64(m.FrameBudget.Microseconds())), formatConsoleMicros(float64(m.LastFrame.Microseconds()))), func() chipTone {
+				if m.LastFrame > m.FrameBudget {
+					return chipWarning
+				}
+				return chipSuccess
+			}())
+		})
+		ui.Text(c, i18n.Tf("console.assets.cache_hit", m.CacheHitRate*100, m.Cache.Entries, formatConsoleBytes(m.Cache.UsedBytes), formatConsoleBytes(m.Cache.MaxBytes))).FontSize(typeMicro).FontFeatures("tnum").TextColor(theme.TextMuted).SingleLine()
+		ui.Text(c, i18n.Tf("console.assets.ocr_queue", m.OCRQueueDepth)).FontSize(typeMicro).FontFeatures("tnum").TextColor(theme.TextMuted).SingleLine()
 	})
 }
 
