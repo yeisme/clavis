@@ -223,7 +223,7 @@ func (s *SQLiteStateStore) LoadStatusMeta(ctx context.Context) (DeviceStatusMeta
 		lastSync = time.Unix(0, ns).UTC()
 	}
 	allowed := parseAllowedClasses(stateStr(row, 8))
-	if len(allowed) == 0 {
+	if allowed == nil {
 		allowed = coresync.Phase1SyncPlan().AllowedClasses()
 	}
 	pendingAck := uint64(0)
@@ -260,7 +260,7 @@ func (s *SQLiteStateStore) SaveStatusMeta(ctx context.Context, meta DeviceStatus
 		return coresync.ErrStateStoreNil
 	}
 	allowed := meta.AllowedClasses
-	if len(allowed) == 0 {
+	if allowed == nil {
 		allowed = coresync.Phase1SyncPlan().AllowedClasses()
 	}
 	var lastNS int64
@@ -369,7 +369,7 @@ func NewDirStatusReader(stateStore *SQLiteStateStore, defaultSyncDir string) fun
 			}
 		}
 		allowed := meta.AllowedClasses
-		if len(allowed) == 0 {
+		if allowed == nil {
 			allowed = coresync.Phase1SyncPlan().AllowedClasses()
 		}
 		configured := strings.TrimSpace(meta.AccountID) != "" || recoveryReady || effectiveDir != ""
@@ -400,6 +400,9 @@ func NewDirStatusReader(stateStore *SQLiteStateStore, defaultSyncDir string) fun
 }
 
 func formatAllowedClasses(classes []coresync.DataClass) string {
+	if classes != nil && len(classes) == 0 {
+		return "-"
+	}
 	parts := make([]string, 0, len(classes))
 	for _, c := range classes {
 		if c == coresync.Passwords || c == coresync.KeyManager || strings.TrimSpace(string(c)) == "" {
@@ -413,6 +416,9 @@ func formatAllowedClasses(classes []coresync.DataClass) string {
 func parseAllowedClasses(raw string) []coresync.DataClass {
 	if strings.TrimSpace(raw) == "" {
 		return nil
+	}
+	if strings.TrimSpace(raw) == "-" {
+		return []coresync.DataClass{}
 	}
 	var out []coresync.DataClass
 	for _, part := range strings.Split(raw, ",") {

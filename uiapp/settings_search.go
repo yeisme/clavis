@@ -104,6 +104,8 @@ func settingsPageKeywords(pageKey string) string {
 		return i18n.Bilingual("settings.search.kw.configs") + " " + i18n.Bilingual("settings.section.configs")
 	case "security":
 		return i18n.Bilingual("settings.search.kw.security") + " " + i18n.Bilingual("settings.section.security")
+	case "sync":
+		return i18n.Bilingual("settings.search.kw.sync") + " " + i18n.Bilingual("settings.section.sync")
 	case "about":
 		return i18n.Bilingual("settings.search.kw.about") + " " + i18n.Bilingual("settings.section.about")
 	default:
@@ -181,7 +183,7 @@ func settingsSearchQuery(query string, cfg config.ClavisConfig) []settingsSearch
 	var out []settingsSearchResult
 
 	// 1. Pages
-	for _, p := range settingsPages() {
+	for _, p := range settingsPagesForConfig(cfg) {
 		gLabel := settingsGroupLabel(p.Group)
 		hay := strings.Join([]string{gLabel, i18n.Bilingual("settings.group." + p.Group), p.Label, p.Hint, p.Key, settingsPageKeywords(p.Key)}, " ")
 		if settingsSearchMatchesTokens(hay, qTrim) {

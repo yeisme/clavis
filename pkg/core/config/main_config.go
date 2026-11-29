@@ -1816,6 +1816,34 @@ func (c DaemonConfig) toTOML() *toml.Table {
 	return t
 }
 
+// ExperimentalConfig contains opt-in features that are disabled by default.
+type ExperimentalConfig struct {
+	SyncGUI bool `json:"syncGUI"`
+}
+
+func DefaultExperimentalConfig() ExperimentalConfig {
+	return ExperimentalConfig{}
+}
+
+func decodeExperimentalConfig(tbl *toml.Table, path string) (ExperimentalConfig, error) {
+	cfg := DefaultExperimentalConfig()
+	if tbl == nil {
+		return cfg, nil
+	}
+	if b, ok, err := optionalBool(tbl, "sync_gui", path); err != nil {
+		return cfg, err
+	} else if ok {
+		cfg.SyncGUI = b
+	}
+	return cfg, nil
+}
+
+func (c ExperimentalConfig) toTOML() *toml.Table {
+	t := toml.NewTable()
+	t.Set("sync_gui", toml.BoolVal(c.SyncGUI))
+	return t
+}
+
 // MainConfig represents config.toml.
 type MainConfig struct {
 	Trigger      TriggerConfig      `json:"trigger"`
@@ -1830,6 +1858,7 @@ type MainConfig struct {
 	CLI          CLIConfig          `json:"cli"`
 	MCP          MCPConfig          `json:"mcp"`
 	Terminal     TerminalConfig     `json:"terminal"`
+	Experimental ExperimentalConfig `json:"experimental"`
 }
 
 func DefaultMainConfig() MainConfig {
@@ -1846,6 +1875,7 @@ func DefaultMainConfig() MainConfig {
 		CLI:          DefaultCLIConfig(),
 		MCP:          DefaultMCPConfig(),
 		Terminal:     DefaultTerminalConfig(),
+		Experimental: DefaultExperimentalConfig(),
 	}
 }
 
@@ -1908,6 +1938,10 @@ func MainConfigFromTOML(tbl *toml.Table) (MainConfig, error) {
 	if err != nil {
 		return MainConfig{}, err
 	}
+	experimentalTbl, _, err := optionalTable(tbl, "experimental", "")
+	if err != nil {
+		return MainConfig{}, err
+	}
 
 	trigger, err := decodeTriggerConfig(triggerTbl, "trigger")
 	if err != nil {
@@ -1957,7 +1991,11 @@ func MainConfigFromTOML(tbl *toml.Table) (MainConfig, error) {
 	if err != nil {
 		return MainConfig{}, err
 	}
-	return MainConfig{Trigger: trigger, Keymap: keymap, Appearance: appearance, AI: aiCfg, Clipboard: clipboard, IME: ime, InputEngine: inputEngine, SelectionBar: selectionBar, Daemon: daemon, CLI: cli, MCP: mcp, Terminal: terminal}, nil
+	experimental, err := decodeExperimentalConfig(experimentalTbl, "experimental")
+	if err != nil {
+		return MainConfig{}, err
+	}
+	return MainConfig{Trigger: trigger, Keymap: keymap, Appearance: appearance, AI: aiCfg, Clipboard: clipboard, IME: ime, InputEngine: inputEngine, SelectionBar: selectionBar, Daemon: daemon, CLI: cli, MCP: mcp, Terminal: terminal, Experimental: experimental}, nil
 }
 
 // Encode serializes MainConfig to deterministic TOML.
@@ -1975,5 +2013,6 @@ func (c MainConfig) Encode() string {
 	root.Set("cli", toml.TableVal(c.CLI.toTOML()))
 	root.Set("mcp", toml.TableVal(c.MCP.toTOML()))
 	root.Set("terminal", toml.TableVal(c.Terminal.toTOML()))
+	root.Set("experimental", toml.TableVal(c.Experimental.toTOML()))
 	return toml.Encode(root)
 }

@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"math"
 	"strings"
@@ -15,6 +16,7 @@ import (
 type StatusSnapshot struct {
 	Account           string
 	DeviceID          string
+	DeviceFingerprint string
 	LoggedIn          bool
 	RecoveryReady     bool
 	LocalVersion      int64
@@ -75,19 +77,28 @@ func (c *Client) StatusSnapshot(ctx context.Context) (StatusSnapshot, host.Opera
 
 	c.mu.Lock()
 	account, device, state := c.accountID, c.deviceID, c.stateStore
+	var publicKey ed25519.PublicKey
+	if len(c.privateKey) == ed25519.PrivateKeySize {
+		publicKey = append(ed25519.PublicKey(nil), c.privateKey.Public().(ed25519.PublicKey)...)
+	}
 	loggedIn := strings.TrimSpace(account) != ""
 	plan := c.plan
 	conflictCount := len(c.conflicts)
 	recoveryReady := c.recoveryReady
 	c.mu.Unlock()
 
+	fingerprint := ""
+	if len(publicKey) == ed25519.PublicKeySize {
+		fingerprint = PairingFingerprint(publicKey)
+	}
 	snapshot := StatusSnapshot{
-		Account:        redactIdentifier(account),
-		DeviceID:       redactIdentifier(device),
-		LoggedIn:       loggedIn,
-		RecoveryReady:  recoveryReady,
-		Conflicts:      conflictCount,
-		AllowedClasses: plan.AllowedClasses(),
+		Account:           redactIdentifier(account),
+		DeviceID:          redactIdentifier(device),
+		DeviceFingerprint: fingerprint,
+		LoggedIn:          loggedIn,
+		RecoveryReady:     recoveryReady,
+		Conflicts:         conflictCount,
+		AllowedClasses:    plan.AllowedClasses(),
 	}
 	result := host.OperationResult{State: host.StateReady, ObservedAt: time.Now().UTC()}
 

@@ -1194,6 +1194,28 @@ func (s *SQLiteSyncStore) GetRecoverySalt(account, device string, signature []by
 	return s.ensureRecoveryRowLocked(account)
 }
 
+// SetRecoverySalt stores the account recovery salt received from a verified
+// shared-directory recovery record. A joined device initially creates a local
+// placeholder row, so replacing that value is required before a post-restart
+// recovery-code verification can derive the same key.
+func (s *SQLiteSyncStore) SetRecoverySalt(account string, salt []byte) (err error) {
+	if !validID(account) || len(salt) != 32 {
+		return errors.New("sync: invalid recovery salt")
+	}
+	defer func() {
+		if protectErr := s.secureOwnedFiles(); protectErr != nil {
+			err = errors.Join(err, fmt.Errorf("sync: protect database files: %w", protectErr))
+		}
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.ensureRecoveryRowLocked(account); err != nil {
+		return err
+	}
+	_, err = s.db.Execute(context.Background(), `UPDATE sync_account_recovery SET recovery_salt=? WHERE account_id=?`, append([]byte(nil), salt...), account)
+	return err
+}
+
 func (s *SQLiteSyncStore) SetRecoveryWrap(account, device string, wrapped, signature []byte) (err error) {
 	defer func() {
 		if protectErr := s.secureOwnedFiles(); protectErr != nil {

@@ -793,7 +793,10 @@ func TestSettingsView_AllFourTabsKeychainAndValidationErrors(t *testing.T) {
 	ctrl.APIKeyStatus()
 
 	if len(settingsPages()) != 14 {
-		t.Fatalf("settingsPages() len = %d, want 14", len(settingsPages()))
+		t.Fatalf("default settingsPages() len = %d, want 14", len(settingsPages()))
+	}
+	if len(settingsPagesWithSync(true)) != 15 {
+		t.Fatalf("sync_gui=true settingsPages() len = %d, want 15", len(settingsPagesWithSync(true)))
 	}
 
 	tt := ui.NewTester(ctrl.SettingsView, 760, 560)

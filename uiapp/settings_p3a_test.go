@@ -18,9 +18,12 @@ func TestP3A_SinglePageSourceAndZeroLegacyNavSymbols(t *testing.T) {
 	defer i18n.SetLanguage(prevLang)
 	i18n.SetLanguage(i18n.English)
 
-	pages := settingsPages()
-	if len(pages) != 14 {
-		t.Fatalf("settingsPages() len = %d, want 14", len(pages))
+	if pages := settingsPages(); len(pages) != 14 {
+		t.Fatalf("default settingsPages() len = %d, want 14", len(pages))
+	}
+	pages := settingsPagesWithSync(true)
+	if len(pages) != 15 {
+		t.Fatalf("sync_gui=true settingsPages() len = %d, want 15", len(pages))
 	}
 	groups := settingsGroups()
 	if len(groups) != 5 {

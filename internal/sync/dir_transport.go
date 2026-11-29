@@ -53,6 +53,31 @@ type DirSyncReport struct {
 	Diagnostics        []coresync.SyncDiagnostic `json:"diagnostics,omitempty"`
 }
 
+// BootstrapResult contains the one-time recovery material returned to the
+// caller during account initialization. RecoveryCode is intentionally not
+// retained by the transport or included in any status value.
+type BootstrapResult struct {
+	RecoveryCode      string `json:"recoveryCode"`
+	DeviceID          string `json:"deviceId"`
+	DeviceFingerprint string `json:"deviceFingerprint"`
+}
+
+// DeviceInfo is the non-secret device metadata used by the Sync GUI. Public
+// keys are represented only by their short fingerprint, and the watermark is
+// the local replica's durable progress cursor.
+type DeviceInfo struct {
+	DeviceID    string `json:"deviceId"`
+	Fingerprint string `json:"fingerprint"`
+	Watermark   uint64 `json:"watermark"`
+	Current     bool   `json:"current"`
+}
+
+// Compatibility aliases keep the public GUI vocabulary explicit while
+// allowing callers that use the shorter transport-oriented names to migrate
+// without copying metadata types.
+type BootstrapAccountResult = BootstrapResult
+type SyncDevice = DeviceInfo
+
 // DirInspection holds read-only metadata gathered by inspecting a shared sync
 // directory without writing any files or creating directories.
 type DirInspection struct {
@@ -156,7 +181,8 @@ func OpenDirTransport(ctx context.Context, opts DirTransportOptions) (*DirTransp
 		return nil, fmt.Errorf("sync: invalid device id: %w", err)
 	}
 	plan := coresync.Phase1SyncPlan()
-	if opts.Plan != nil {
+	planProvided := opts.Plan != nil
+	if planProvided {
 		plan = *opts.Plan
 	}
 	if err := plan.Validate(); err != nil {
@@ -171,12 +197,28 @@ func OpenDirTransport(ctx context.Context, opts DirTransportOptions) (*DirTransp
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureSafeDir(absSyncDir); err != nil {
-		return nil, fmt.Errorf("sync: unsafe sync dir: %w", err)
-	}
 	absPrivateDir, err := filepath.Abs(opts.PrivateDir)
 	if err != nil {
 		return nil, err
+	}
+	privateMissing := false
+	if _, statErr := os.Lstat(absPrivateDir); statErr != nil {
+		privateMissing = errors.Is(statErr, os.ErrNotExist)
+		if !privateMissing {
+			return nil, fmt.Errorf("sync: private dir: %w", statErr)
+		}
+	}
+	if err := requireSafeDir(absSyncDir); err != nil {
+		// A first-time setup may create the user-selected root while its private
+		// store is also new. Once private state exists, a missing root is a
+		// reopen error and must not be recreated silently.
+		if privateMissing && errors.Is(err, os.ErrNotExist) {
+			if mkdirErr := os.MkdirAll(absSyncDir, 0o700); mkdirErr != nil {
+				return nil, fmt.Errorf("sync: create sync dir: %w", mkdirErr)
+			}
+		} else {
+			return nil, fmt.Errorf("sync: unsafe sync dir: %w", err)
+		}
 	}
 	if err := os.MkdirAll(absPrivateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("sync: create private dir: %w", err)
@@ -200,6 +242,22 @@ func OpenDirTransport(ctx context.Context, opts DirTransportOptions) (*DirTransp
 	if err != nil {
 		_ = store.Close()
 		return nil, err
+	}
+	if !planProvided {
+		// Reuse the last persisted allowlist for this account. A private
+		// directory can be reused only by its original account, so ignore
+		// metadata belonging to another account instead of crossing policy
+		// boundaries during first-run setup.
+		if meta, metaErr := stateStore.LoadStatusMeta(ctx); metaErr == nil &&
+			(meta.AccountID == "" || meta.AccountID == opts.AccountID) && meta.AllowedClasses != nil {
+			persisted, planErr := coresync.SyncPlanFromAllowedClasses(meta.AllowedClasses)
+			if planErr != nil {
+				_ = stateStore.Close()
+				_ = store.Close()
+				return nil, planErr
+			}
+			plan = persisted
+		}
 	}
 
 	var client *coresync.Client
@@ -298,14 +356,293 @@ func (t *DirTransport) Close() error {
 	return errors.Join(errs...)
 }
 
-func (t *DirTransport) Client() *coresync.Client        { return t.client }
-func (t *DirTransport) Store() *storage.SQLiteSyncStore { return t.store }
-func (t *DirTransport) StateStore() *SQLiteStateStore   { return t.stateStore }
-func (t *DirTransport) SyncDir() string                 { return t.syncDir }
-func (t *DirTransport) Plan() coresync.SyncPlan         { return t.plan }
+func (t *DirTransport) Client() *coresync.Client {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.client
+}
 
-func (t *DirTransport) DevicePublicKey() ed25519.PublicKey { return t.client.DevicePublicKey() }
-func (t *DirTransport) X25519PublicKey() []byte            { return t.client.X25519PublicKey() }
+func (t *DirTransport) Store() *storage.SQLiteSyncStore {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.store
+}
+
+func (t *DirTransport) StateStore() *SQLiteStateStore {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stateStore
+}
+
+// RefreshRecoveryMaterial ingests the signed recovery record from the shared
+// directory without running a synchronization pass. It is used when a device
+// was joined with recovery verification deferred and the process was restarted
+// before the code was entered.
+func (t *DirTransport) RefreshRecoveryMaterial(ctx context.Context) error {
+	if t == nil {
+		return coresync.ErrStateStoreNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil || t.store == nil {
+		return coresync.ErrStateStoreNil
+	}
+	return t.ingestRecoveryRecordsLocked()
+}
+
+func (t *DirTransport) SyncDir() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.syncDir
+}
+
+func (t *DirTransport) Plan() coresync.SyncPlan {
+	if t == nil {
+		return coresync.SyncPlan{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.plan
+}
+
+func (t *DirTransport) DevicePublicKey() ed25519.PublicKey {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil {
+		return nil
+	}
+	return t.client.DevicePublicKey()
+}
+
+func (t *DirTransport) X25519PublicKey() []byte {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil {
+		return nil
+	}
+	return t.client.X25519PublicKey()
+}
+
+func (t *DirTransport) DeviceFingerprint() string {
+	publicKey := t.DevicePublicKey()
+	if len(publicKey) != ed25519.PublicKeySize {
+		return ""
+	}
+	return coresync.PairingFingerprint(publicKey)
+}
+
+// BootstrapAccountWithFingerprint preserves the original BootstrapAccount
+// compatibility signature while exposing the metadata needed by the GUI.
+func (t *DirTransport) BootstrapAccountWithFingerprint(ctx context.Context) (BootstrapResult, error) {
+	code, err := t.BootstrapAccount(ctx)
+	if err != nil {
+		return BootstrapResult{}, err
+	}
+	if t == nil {
+		return BootstrapResult{}, coresync.ErrStateStoreNil
+	}
+	t.mu.Lock()
+	deviceID := t.deviceID
+	client := t.client
+	t.mu.Unlock()
+	if client == nil {
+		return BootstrapResult{}, coresync.ErrStateStoreNil
+	}
+	publicKey := client.DevicePublicKey()
+	if len(publicKey) != ed25519.PublicKeySize {
+		return BootstrapResult{}, errors.New("sync: device public key is unavailable")
+	}
+	return BootstrapResult{
+		RecoveryCode:      code,
+		DeviceID:          deviceID,
+		DeviceFingerprint: coresync.PairingFingerprint(publicKey),
+	}, nil
+}
+
+// BootstrapAccountResult is a descriptive alias for
+// BootstrapAccountWithFingerprint.
+func (t *DirTransport) BootstrapAccountResult(ctx context.Context) (BootstrapResult, error) {
+	return t.BootstrapAccountWithFingerprint(ctx)
+}
+
+// ListDevices returns a lock-safe copy of active device metadata. It performs
+// no network I/O and never returns private keys or other key material.
+func (t *DirTransport) ListDevices(contexts ...context.Context) ([]DeviceInfo, error) {
+	if t == nil {
+		return nil, coresync.ErrStateStoreNil
+	}
+	ctx := context.Background()
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.store == nil || t.client == nil {
+		return nil, coresync.ErrStateStoreNil
+	}
+	devices, err := t.store.ListActiveDevices(t.accountID)
+	if err != nil {
+		return nil, err
+	}
+	current := t.deviceID
+	out := make([]DeviceInfo, 0, len(devices))
+	for _, deviceID := range devices {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pub, pubErr := t.store.DevicePublicKey(t.accountID, deviceID)
+		if pubErr != nil {
+			return nil, pubErr
+		}
+		watermark, watermarkErr := t.store.Watermark(t.accountID, deviceID)
+		if watermarkErr != nil {
+			return nil, watermarkErr
+		}
+		out = append(out, DeviceInfo{
+			DeviceID:    deviceID,
+			Fingerprint: coresync.PairingFingerprint(pub),
+			Watermark:   watermark,
+			Current:     deviceID == current,
+		})
+	}
+	return out, nil
+}
+
+// ListConflicts returns a deep copy of local conflicts for the GUI. Conflict
+// payloads are deliberately kept out of StatusSnapshot and audit values, but
+// are available here so the resolution UI can show both choices.
+func (t *DirTransport) ListConflicts(_ ...context.Context) []coresync.ConflictEntry {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil {
+		return nil
+	}
+	return t.client.ListConflicts()
+}
+
+// AuditSnapshot returns metadata-only audit events. The underlying store
+// records object digests, never plaintext payloads, and this method returns a
+// detached slice for lock-free readers.
+func (t *DirTransport) AuditSnapshot() []coresync.AuditEvent {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.store == nil {
+		return nil
+	}
+	events := t.store.AuditForAccount(t.accountID)
+	return append([]coresync.AuditEvent(nil), events...)
+}
+
+// SetAllowedClasses persists the canonical sync allowlist in the private
+// state database and updates the in-memory client atomically with respect to
+// other transport operations.
+func (t *DirTransport) SetAllowedClasses(ctx context.Context, classes []coresync.DataClass) error {
+	if t == nil {
+		return coresync.ErrStateStoreNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	plan, err := coresync.SyncPlanFromAllowedClasses(classes)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil || t.stateStore == nil {
+		return coresync.ErrStateStoreNil
+	}
+	return t.setPlanLocked(ctx, plan)
+}
+
+// SetSyncPlan persists a complete allowlist plan. It is an explicit alias for
+// callers that already hold a SyncPlan value.
+func (t *DirTransport) SetSyncPlan(ctx context.Context, plan coresync.SyncPlan) error {
+	if err := plan.Validate(); err != nil {
+		return err
+	}
+	return t.SetAllowedClasses(ctx, plan.AllowedClasses())
+}
+
+// SyncPlan returns the current in-memory allowlist plan.
+func (t *DirTransport) SyncPlan() coresync.SyncPlan { return t.Plan() }
+
+// SetClassEnabled persists one allowlist toggle.
+func (t *DirTransport) SetClassEnabled(ctx context.Context, class coresync.DataClass, enabled bool) error {
+	if t == nil {
+		return coresync.ErrStateStoreNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	current := t.plan
+	plan, err := current.WithClassEnabled(class, enabled)
+	if err != nil {
+		return err
+	}
+	if t.client == nil || t.stateStore == nil {
+		return coresync.ErrStateStoreNil
+	}
+	return t.setPlanLocked(ctx, plan)
+}
+
+func (t *DirTransport) setPlanLocked(ctx context.Context, plan coresync.SyncPlan) error {
+	if t.client == nil || t.stateStore == nil {
+		return coresync.ErrStateStoreNil
+	}
+	previous := t.plan
+	if err := t.client.ConfigurePlan(plan); err != nil {
+		return err
+	}
+	t.plan = plan
+	if err := t.persistStatusLocked(ctx); err != nil {
+		t.plan = previous
+		_ = t.client.ConfigurePlan(previous)
+		return err
+	}
+	return nil
+}
 
 // BootstrapAccount initializes this device as the first/coordinator device for
 // the account, confirms a recovery code, and publishes public device metadata
@@ -680,7 +1017,22 @@ func (t *DirTransport) SyncOnce(ctx context.Context) (DirSyncReport, error) {
 
 // StatusSnapshot returns a local-only read-only status snapshot.
 func (t *DirTransport) StatusSnapshot(ctx context.Context) (coresync.StatusSnapshot, host.OperationResult, error) {
-	return NewDirStatusReader(t.stateStore, t.syncDir)(ctx)
+	if t == nil {
+		res := host.OperationResult{State: host.StateUnknown, Code: "state_unavailable", ObservedAt: time.Now().UTC()}
+		return coresync.StatusSnapshot{AllowedClasses: coresync.Phase1SyncPlan().AllowedClasses()}, res, coresync.ErrStateStoreNil
+	}
+	t.mu.Lock()
+	stateStore := t.stateStore
+	syncDir := t.syncDir
+	client := t.client
+	t.mu.Unlock()
+	snapshot, result, err := NewDirStatusReader(stateStore, syncDir)(ctx)
+	if client != nil {
+		if publicKey := client.DevicePublicKey(); len(publicKey) == ed25519.PublicKeySize {
+			snapshot.DeviceFingerprint = coresync.PairingFingerprint(publicKey)
+		}
+	}
+	return snapshot, result, err
 }
 
 // InspectDirReadOnly inspects a shared sync directory without writing anything.
@@ -1098,6 +1450,9 @@ func (t *DirTransport) ingestRecoveryRecordsLocked() error {
 		if !ed25519.Verify(pub, coresync.RecoveryWrapCanonical(rec.AccountID, rec.DeviceID, rec.Wrapped), rec.Signature) {
 			continue
 		}
+		if err := t.store.SetRecoverySalt(rec.AccountID, rec.Salt); err != nil {
+			continue
+		}
 		t.client.SetRecoveryMaterial(rec.Salt, rec.Wrapped)
 		_ = t.store.SetRecoveryWrap(rec.AccountID, rec.DeviceID, rec.Wrapped, rec.Signature)
 	}
@@ -1441,6 +1796,21 @@ func ensureSafeDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a real directory", dir)
+	}
+	return nil
+}
+
+// requireSafeDir validates the operator-selected shared root without creating
+// it. A missing root on reopen must remain an actionable error instead of
+// silently producing an empty local directory.
+func requireSafeDir(dir string) error {
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err

@@ -1264,7 +1264,7 @@ var enTable = map[string]string{
 	"settings.search.kw.permissions":                   "permissions accessibility input_monitoring screen_recording monitor hook grant system settings",
 	"settings.search.kw.configs":                       "configs config files toml directory folder open main leader snippets glossary ime_rules prompts components workflows quickjump validation system",
 	"settings.search.kw.security":                      "security vault password secret secretref keychain ttl user-only audit metadata 1password bitwarden system",
-	"settings.search.kw.about":                         "about version sync account device cloud local diagnostics recovery secure_input",
+	"settings.search.kw.about":                         "about version local diagnostics secure_input",
 	"engine.file.open":                                 "Open",
 	"engine.file.reveal":                               "Reveal in Finder",
 	"engine.file.copy_path":                            "Copy Path",

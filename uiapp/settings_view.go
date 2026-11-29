@@ -183,7 +183,7 @@ func (a *AppController) renderSettingsSidebar(c *ui.Context, pageKey string, cfg
 					return
 				}
 				lastGroup := ""
-				for _, meta := range settingsPages() {
+				for _, meta := range settingsPagesForConfig(cfg) {
 					item := meta
 					if item.Group != lastGroup {
 						ui.Text(c.Key("settings-rail-group:"+item.Group), settingsGroupLabel(item.Group)).
@@ -231,7 +231,7 @@ func (a *AppController) renderSettingsSidebar(c *ui.Context, pageKey string, cfg
 func (a *AppController) renderSettingsPaneHeader(c *ui.Context, theme *ui.Theme, pageKey string) {
 	meta, ok := settingsPageByKey(pageKey)
 	if !ok {
-		meta = settingsPages()[0]
+		meta = settingsPageCatalog()[0]
 	}
 	groupLabel := settingsGroupLabel(meta.Group)
 	notice, hasNotice := a.pageNotice(meta.Key)
@@ -278,6 +278,8 @@ func (a *AppController) renderSettingsSection(
 		a.renderSettingsAppearanceSection(c, theme, cfg)
 	case "security":
 		a.renderSettingsSecuritySection(c, theme)
+	case "sync":
+		a.renderSettingsSyncSection(c, theme)
 	case "about":
 		a.renderSettingsAboutSection(c, theme)
 	case "ai":
@@ -305,7 +307,6 @@ func (a *AppController) renderSettingsAboutSection(c *ui.Context, theme *ui.Them
 	settingsSourceCard(c, theme, i18n.T("settings.section.about"), "[about]", func() {
 		settingsHint(c, theme, i18n.T("settings.section.about.hint"))
 	})
-	a.renderSyncStatusCard(c, theme)
 }
 
 // renderSettingsGeneralSection draws the interactive trigger editors.

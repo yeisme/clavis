@@ -177,6 +177,7 @@ type desktopApp struct {
 	learningWriter           *storage.LearningWriter
 	blocklistStore           *storage.UserBlocklistStore
 	syncStateStore           *internalsync.SQLiteStateStore
+	syncActions              *desktopSyncActions
 	clipStore                clipboard.Store
 	mediaStore               *clipboard.MediaStore
 	auditLog                 *automation.AuditLog
@@ -336,12 +337,6 @@ func initDesktopSyncStatus(ctx context.Context, userDataDir string) (*internalsy
 		}
 	}
 	syncDir := strings.TrimSpace(os.Getenv("CLAVIS_SYNC_DIR"))
-	if syncDir == "" {
-		candidate := filepath.Join(userDataDir, "sync-dir")
-		if info, statErr := os.Lstat(candidate); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			syncDir = candidate
-		}
-	}
 	return stateStore, internalsync.NewDirStatusReader(stateStore, syncDir)
 }
 
@@ -552,6 +547,13 @@ func (a *desktopApp) start() {
 	keychainStore := secrets.NewMyGoSecretsStore(keychainService)
 	fileStore := secrets.NewFileStore(secrets.DefaultKeysPath(cfgDir))
 	secretStore := &secrets.LayeredStore{File: fileStore, Keychain: keychainStore}
+	syncKeyStore := secrets.NewSyncKeyStore(cfgDir)
+	if err := secrets.MigrateSyncSecrets(fileStore, syncKeyStore); err != nil {
+		fmt.Fprintf(os.Stderr, "Clavis sync keystore migration failed: %v\n", err)
+		cancel()
+		mygo.App.Quit()
+		return
+	}
 	// Keychain fallback stays off: the key now lives in the 0600 file, and reading the
 	// keychain from the AI path is exactly what raised an authorisation dialog on every
 	// keystroke after this app was rebuilt. Migration was done once by hand.
@@ -727,6 +729,14 @@ func (a *desktopApp) start() {
 	})
 	if syncStatusReader != nil {
 		controller.SetSyncStatusReader(syncStatusReader)
+	}
+	// Same directory as the status reader above, so the status card sees what
+	// the Sync page's actions change. Device keys live in the independent
+	// encrypted sync keystore.
+	var syncActions *desktopSyncActions
+	if dataDir != "" && cfg.Main.Experimental.SyncGUI {
+		syncActions = newDesktopSyncActions(dataDir, syncKeyStore, defaultDesktopSyncDir(dataDir), nil)
+		controller.SetSyncActions(syncActions)
 	}
 
 	initW, initH := uiapp.PreferredCapsuleSize(engine.PhaseLeader, cfg.Main.Appearance)
@@ -991,6 +1001,7 @@ func (a *desktopApp) start() {
 	a.learningWriter = learningWriter
 	a.blocklistStore = blocklistStore
 	a.syncStateStore = syncStateStore
+	a.syncActions = syncActions
 	a.clipStore = clipStore
 	a.mediaStore = mediaStore
 	a.auditLog = auditLog
@@ -3281,6 +3292,7 @@ func (a *desktopApp) shutdown() {
 		sqliteStore := a.sqliteStore
 		learningWriter := a.learningWriter
 		syncStateStore := a.syncStateStore
+		syncActions := a.syncActions
 		tray := a.tray
 		a.bridgeRunning = false
 		a.mu.Unlock()
@@ -3323,6 +3335,9 @@ func (a *desktopApp) shutdown() {
 		}
 		if sqliteStore != nil {
 			_ = sqliteStore.Close()
+		}
+		if syncActions != nil {
+			_ = syncActions.Close()
 		}
 		if syncStateStore != nil {
 			_ = syncStateStore.Close()

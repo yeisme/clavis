@@ -1009,6 +1009,8 @@ func (a *AppController) settingsPageDirty(pageKey string) bool {
 		return a.templatesPageDirty(cfg)
 	case "ai":
 		return a.aiPageDirty()
+	case "sync":
+		return a.syncPageDirty()
 	default:
 		return false
 	}
@@ -1024,7 +1026,8 @@ func (a *AppController) anySettingsPageDirty() bool {
 		a.workflowPageDirty(cfg) ||
 		a.leaderPageDirty(cfg) ||
 		a.templatesPageDirty(cfg) ||
-		a.aiPageDirty()
+		a.aiPageDirty() ||
+		a.syncPageDirty()
 }
 
 func (a *AppController) syncDocumentEdited() {

@@ -43,8 +43,12 @@ type encryptedVaultEnvelope struct {
 // <dir>/vault.key file so headless tests and locally rebuilt macOS binaries never
 // break or trigger SecurityAgent authorization prompts.
 type EncryptedVaultStore struct {
-	dir      string
-	keychain APIKeyStore
+	dir             string
+	keychain        APIKeyStore
+	dataFileName    string
+	keyFileName     string
+	keychainAccount string
+	aad             string
 
 	mu     sync.Mutex
 	cache  map[string]string
@@ -52,26 +56,50 @@ type EncryptedVaultStore struct {
 	key    []byte
 }
 
+var encryptedStoreLocks sync.Map
+
 var _ SecretValueStore = (*EncryptedVaultStore)(nil)
 
 // NewEncryptedVaultStore creates an AES-256-GCM encrypted store under dir.
 // If keychain is non-nil, the 32-byte master key is stored/loaded there first,
 // with automatic fallback to <dir>/vault.key (0600).
 func NewEncryptedVaultStore(dir string, keychain APIKeyStore) *EncryptedVaultStore {
+	return newEncryptedVaultStore(dir, keychain, encryptedVaultFileName, encryptedVaultKeyName, encryptedVaultKeyAccount, encryptedVaultAAD)
+}
+
+// NewEncryptedVaultStoreWithFiles creates an encrypted store with explicit
+// data and master-key filenames while retaining the standard envelope format.
+func NewEncryptedVaultStoreWithFiles(dir, dataFileName, keyFileName string) *EncryptedVaultStore {
+	return newEncryptedVaultStore(dir, nil, dataFileName, keyFileName, "", encryptedVaultAAD)
+}
+
+func newEncryptedVaultStore(dir string, keychain APIKeyStore, dataFileName, keyFileName, keychainAccount, aad string) *EncryptedVaultStore {
 	return &EncryptedVaultStore{
-		dir:      strings.TrimSpace(dir),
-		keychain: keychain,
+		dir:             strings.TrimSpace(dir),
+		keychain:        keychain,
+		dataFileName:    strings.TrimSpace(dataFileName),
+		keyFileName:     strings.TrimSpace(keyFileName),
+		keychainAccount: strings.TrimSpace(keychainAccount),
+		aad:             strings.TrimSpace(aad),
 	}
 }
 
 // DataPath returns the encrypted vault data file path (<dir>/vault_secrets.enc).
 func (s *EncryptedVaultStore) DataPath() string {
-	return filepath.Join(s.dir, encryptedVaultFileName)
+	name := s.dataFileName
+	if name == "" {
+		name = encryptedVaultFileName
+	}
+	return filepath.Join(s.dir, name)
 }
 
 // KeyPath returns the fallback master key file path (<dir>/vault.key).
 func (s *EncryptedVaultStore) KeyPath() string {
-	return filepath.Join(s.dir, encryptedVaultKeyName)
+	name := s.keyFileName
+	if name == "" {
+		name = encryptedVaultKeyName
+	}
+	return filepath.Join(s.dir, name)
 }
 
 func (s *EncryptedVaultStore) ReadKey(account string) (string, error) {
@@ -81,6 +109,12 @@ func (s *EncryptedVaultStore) ReadKey(account string) (string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	fileLock := encryptedStoreLock(s.DataPath())
+	fileLock.Lock()
+	defer fileLock.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return "", err
+	}
 	if err := s.loadLocked(); err != nil {
 		return "", err
 	}
@@ -100,6 +134,12 @@ func (s *EncryptedVaultStore) SaveKey(account, value string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	fileLock := encryptedStoreLock(s.DataPath())
+	fileLock.Lock()
+	defer fileLock.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	if err := s.loadLocked(); err != nil {
 		return err
 	}
@@ -130,6 +170,12 @@ func (s *EncryptedVaultStore) DeleteKey(account string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	fileLock := encryptedStoreLock(s.DataPath())
+	fileLock.Lock()
+	defer fileLock.Unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
 	if err := s.loadLocked(); err != nil {
 		return err
 	}
@@ -146,6 +192,21 @@ func (s *EncryptedVaultStore) DeleteKey(account string) error {
 		s.cache[acct] = prevVal
 		return err
 	}
+	return nil
+}
+
+func encryptedStoreLock(path string) *sync.Mutex {
+	if lock, ok := encryptedStoreLocks.Load(path); ok {
+		return lock.(*sync.Mutex)
+	}
+	lock := &sync.Mutex{}
+	actual, _ := encryptedStoreLocks.LoadOrStore(path, lock)
+	return actual.(*sync.Mutex)
+}
+
+func (s *EncryptedVaultStore) reloadLocked() error {
+	s.loaded = false
+	s.cache = nil
 	return nil
 }
 
@@ -199,7 +260,7 @@ func (s *EncryptedVaultStore) loadLocked() error {
 	if len(nonce) != gcm.NonceSize() {
 		return fmt.Errorf("secrets: invalid vault nonce size %d", len(nonce))
 	}
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, []byte(encryptedVaultAAD))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, []byte(s.encryptionAAD()))
 	if err != nil {
 		return fmt.Errorf("secrets: decrypt %s: %w", dataPath, err)
 	}
@@ -221,8 +282,8 @@ func (s *EncryptedVaultStore) loadExistingKeyLocked() ([]byte, error) {
 		return s.key, nil
 	}
 	var kcErr error
-	if s.keychain != nil {
-		rawHex, err := s.keychain.ReadKey(encryptedVaultKeyAccount)
+	if s.keychain != nil && s.keychainAccount != "" {
+		rawHex, err := s.keychain.ReadKey(s.keychainAccount)
 		if err == nil {
 			k, derr := decodeMasterKeyHex(rawHex)
 			if derr != nil {
@@ -283,8 +344,8 @@ func (s *EncryptedVaultStore) ensureKeyLocked() ([]byte, error) {
 	}
 	encoded := hex.EncodeToString(key)
 
-	if s.keychain != nil {
-		if err := s.keychain.SaveKey(encryptedVaultKeyAccount, encoded); err == nil {
+	if s.keychain != nil && s.keychainAccount != "" {
+		if err := s.keychain.SaveKey(s.keychainAccount, encoded); err == nil {
 			s.key = key
 			return s.key, nil
 		}
@@ -315,7 +376,7 @@ func (s *EncryptedVaultStore) flushLocked(key []byte) error {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return fmt.Errorf("secrets: generate vault nonce: %w", err)
 	}
-	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(encryptedVaultAAD))
+	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(s.encryptionAAD()))
 	env := encryptedVaultEnvelope{
 		Version:    encryptedVaultVersion,
 		Algorithm:  encryptedVaultAlgorithm,
@@ -328,6 +389,13 @@ func (s *EncryptedVaultStore) flushLocked(key []byte) error {
 	}
 	encoded = append(encoded, '\n')
 	return writeAtomicSecretFile(s.DataPath(), encoded, ".vault-secrets-*.tmp")
+}
+
+func (s *EncryptedVaultStore) encryptionAAD() string {
+	if s.aad != "" {
+		return s.aad
+	}
+	return encryptedVaultAAD
 }
 
 func newVaultGCM(key []byte) (cipher.AEAD, error) {
