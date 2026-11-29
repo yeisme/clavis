@@ -352,4 +352,7 @@ func TestSyncCLIRunExitCodesAndEndToEndDirSync(t *testing.T) {
 	if !after.Configured || !after.Enabled || !after.RecoveryReady || after.EnvelopeFiles != 1 {
 		t.Fatalf("unexpected status after run: %+v", after)
 	}
+	if len(after.DeviceList) != 2 || after.TombstoneWatermark != 0 {
+		t.Fatalf("status inventory = devices=%+v tombstone_watermark=%d", after.DeviceList, after.TombstoneWatermark)
+	}
 }

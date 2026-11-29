@@ -67,6 +67,23 @@ func (s *SyncService) AcceptPairingTicket(ctx context.Context, ticket coresync.P
 	return s.transport.AcceptPairingTicket(ctx, ticket, shortCode, authorizerFingerprint, recoveryCode, now)
 }
 
+// RescueWithRecoveryCode joins a brand-new local replica when no paired
+// device is available to issue a one-time pairing ticket.
+func (s *SyncService) RescueWithRecoveryCode(ctx context.Context, recoveryCode string) error {
+	if err := s.valid(); err != nil {
+		return err
+	}
+	return s.transport.RescueWithRecoveryCode(ctx, recoveryCode)
+}
+
+// UploadPocketTagMetadata publishes one validated Schema v6 metadata record.
+func (s *SyncService) UploadPocketTagMetadata(ctx context.Context, objectID string, version uint64, metadata PocketTagMetadata) error {
+	if err := s.valid(); err != nil {
+		return err
+	}
+	return s.transport.UploadPocketTagMetadata(ctx, objectID, version, metadata)
+}
+
 func (s *SyncService) ListDevices(contexts ...context.Context) ([]DeviceInfo, error) {
 	if err := s.valid(); err != nil {
 		return nil, err
