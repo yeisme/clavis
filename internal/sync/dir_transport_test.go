@@ -356,6 +356,12 @@ func TestDirTransportEnforcesPhase1AllowlistAndSecurityBoundaries(t *testing.T) 
 	if err := tx.Upload(ctx, coresync.LearningData, "learn-base", 1, []byte("ok-learn")); err != nil {
 		t.Fatalf("learning_data upload failed: %v", err)
 	}
+	if err := tx.SetAllowedClasses(ctx, []coresync.DataClass{coresync.InputMethod, coresync.LearningData, coresync.Media}); err != nil {
+		t.Fatalf("enable media for size-boundary test: %v", err)
+	}
+	if err := tx.Upload(ctx, coresync.Media, "large-media", 1, make([]byte, defaultDirTransportMaxFileBytes+1)); !errors.Is(err, ErrSyncPayloadTooLarge) {
+		t.Fatalf("large media upload err = %v, want %v", err, ErrSyncPayloadTooLarge)
+	}
 
 	// Symlink inside envelopes dir is rejected during SyncOnce.
 	outside := filepath.Join(t.TempDir(), "outside.json")
@@ -404,5 +410,123 @@ func TestDirTransportEnforcesPhase1AllowlistAndSecurityBoundaries(t *testing.T) 
 	}
 	if err := tx2.Upload(ctx, coresync.LearningData, "persisted", 2, []byte("after-restart")); err != nil {
 		t.Fatalf("upload after restart: %v", err)
+	}
+}
+
+func TestDirTransportRecoveryRescueBootstrapsFreshDevice(t *testing.T) {
+	ctx := context.Background()
+	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secA := newMemorySecretStore()
+	txA, err := OpenDirTransport(ctx, DirTransportOptions{SyncDir: shared, PrivateDir: filepath.Join(t.TempDir(), "a"), AccountID: "rescue-acct", DeviceID: "device-a", SecretStore: secA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txA.Close()
+	code, err := txA.BootstrapAccount(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txA.Upload(ctx, coresync.LearningData, "rescue-object", 1, []byte("recovered")); err != nil {
+		t.Fatal(err)
+	}
+
+	// No pairing ticket or pre-existing private account state is available on
+	// the rescue device. The recovery code and signed public control record are
+	// its only inputs.
+	secD := newMemorySecretStore()
+	txD, err := OpenDirTransport(ctx, DirTransportOptions{SyncDir: shared, PrivateDir: filepath.Join(t.TempDir(), "fresh"), AccountID: "rescue-acct", DeviceID: "device-d", SecretStore: secD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txD.Close()
+	if err := txD.RescueWithRecoveryCode(ctx, code); err != nil {
+		t.Fatalf("RescueWithRecoveryCode: %v", err)
+	}
+	if !txD.Client().SyncEnabled() {
+		t.Fatal("recovery rescue did not enable sync")
+	}
+	report, err := txD.SyncOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Pulled) != 1 || string(report.Pulled[0].Payload) != "recovered" {
+		t.Fatalf("rescue pull = %+v", report.Pulled)
+	}
+}
+
+func TestSchemaV6PocketTagMetadataRejectsMediaAndVaultFields(t *testing.T) {
+	validPocket, err := MarshalPocketTagMetadata(PocketTagMetadata{Kind: MetadataKindPocket, ID: "pocket-1", Name: "Research", Tags: []string{"review"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParsePocketTagMetadata(validPocket)
+	if err != nil || parsed.SchemaVersion != SyncMetadataSchemaV6 || parsed.Kind != MetadataKindPocket {
+		t.Fatalf("parsed metadata = %+v, err=%v", parsed, err)
+	}
+	for _, raw := range []string{
+		`{"schemaVersion":6,"kind":"pocket","id":"p","filePath":"/tmp/image.png"}`,
+		`{"schemaVersion":6,"kind":"tag","id":"t","password":"secret"}`,
+		`{"schemaVersion":6,"kind":"tag","id":"t","key_manager":"secret"}`,
+	} {
+		if _, err := ParsePocketTagMetadata([]byte(raw)); !errors.Is(err, ErrMetadataForbidden) {
+			t.Fatalf("ParsePocketTagMetadata(%s) err=%v, want %v", raw, err, ErrMetadataForbidden)
+		}
+	}
+}
+
+func TestSchemaV6PocketTagMetadataRoundTripsWithoutMedia(t *testing.T) {
+	ctx := context.Background()
+	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	txA, err := OpenDirTransport(ctx, DirTransportOptions{SyncDir: shared, PrivateDir: filepath.Join(t.TempDir(), "a"), AccountID: "meta-acct", DeviceID: "a", SecretStore: newMemorySecretStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txA.Close()
+	code, err := txA.BootstrapAccount(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txB, err := OpenDirTransport(ctx, DirTransportOptions{SyncDir: shared, PrivateDir: filepath.Join(t.TempDir(), "b"), AccountID: "meta-acct", DeviceID: "b", SecretStore: newMemorySecretStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txB.Close()
+	now := time.Now().UTC()
+	bundle, err := txA.CreatePairingBundle(ctx, "b", txB.DevicePublicKey(), txB.X25519PublicKey(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := txB.AcceptPairingTicket(ctx, bundle.Ticket, bundle.ShortCode, coresync.PairingFingerprint(txA.DevicePublicKey()), code, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	classes := []coresync.DataClass{coresync.InputMethod, coresync.LearningData, coresync.ConfigBaseline}
+	if err := txA.SetAllowedClasses(ctx, classes); err != nil {
+		t.Fatal(err)
+	}
+	if err := txB.SetAllowedClasses(ctx, classes); err != nil {
+		t.Fatal(err)
+	}
+	if err := txA.UploadPocketTagMetadata(ctx, "pocket-meta", 1, PocketTagMetadata{Kind: MetadataKindPocket, ID: "pocket-1", Name: "Research", Tags: []string{"review", "env:work"}}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := txB.SyncOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Pulled) != 1 {
+		t.Fatalf("metadata pull = %+v", report.Pulled)
+	}
+	got, err := ParsePocketTagMetadata(report.Pulled[0].Payload)
+	if err != nil || got.ID != "pocket-1" || len(got.Tags) != 2 {
+		t.Fatalf("metadata = %+v, err=%v", got, err)
+	}
+	if bytes.Contains(report.Pulled[0].Payload, []byte("filePath")) {
+		t.Fatal("metadata payload contains media path")
 	}
 }

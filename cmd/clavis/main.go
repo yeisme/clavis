@@ -255,23 +255,26 @@ func usageError(w io.Writer) error {
 }
 
 type syncStatusOutput struct {
-	Code              string               `json:"code"`
-	Configured        bool                 `json:"configured"`
-	Enabled           bool                 `json:"enabled"`
-	RecoveryReady     bool                 `json:"recoveryReady"`
-	Account           string               `json:"account,omitempty"`
-	DeviceID          string               `json:"deviceId,omitempty"`
-	Watermark         uint64               `json:"watermark"`
-	PendingUploads    int                  `json:"pendingUploads"`
-	PendingTombstones int                  `json:"pendingTombstones"`
-	Conflicts         int                  `json:"conflicts"`
-	Devices           int                  `json:"devices"`
-	SyncDir           string               `json:"syncDir,omitempty"`
-	DirExists         bool                 `json:"dirExists"`
-	EnvelopeFiles     int                  `json:"envelopeFiles"`
-	TombstoneFiles    int                  `json:"tombstoneFiles"`
-	Allowlist         []coresync.DataClass `json:"allowlist"`
-	BlockedClasses    []coresync.DataClass `json:"blockedClasses"`
+	Code               string                    `json:"code"`
+	Configured         bool                      `json:"configured"`
+	Enabled            bool                      `json:"enabled"`
+	RecoveryReady      bool                      `json:"recoveryReady"`
+	Account            string                    `json:"account,omitempty"`
+	DeviceID           string                    `json:"deviceId,omitempty"`
+	Watermark          uint64                    `json:"watermark"`
+	PendingUploads     int                       `json:"pendingUploads"`
+	PendingTombstones  int                       `json:"pendingTombstones"`
+	Conflicts          int                       `json:"conflicts"`
+	Devices            int                       `json:"devices"`
+	DeviceList         []internalsync.DeviceInfo `json:"deviceList"`
+	TombstoneWatermark uint64                    `json:"tombstoneWatermark"`
+	Diagnostics        []syncDiagnosticOutput    `json:"diagnostics,omitempty"`
+	SyncDir            string                    `json:"syncDir,omitempty"`
+	DirExists          bool                      `json:"dirExists"`
+	EnvelopeFiles      int                       `json:"envelopeFiles"`
+	TombstoneFiles     int                       `json:"tombstoneFiles"`
+	Allowlist          []coresync.DataClass      `json:"allowlist"`
+	BlockedClasses     []coresync.DataClass      `json:"blockedClasses"`
 }
 
 type syncPlanOutput struct {
@@ -283,15 +286,34 @@ type syncPlanOutput struct {
 }
 
 type syncRunOutput struct {
-	Code               string               `json:"code"`
-	SyncDir            string               `json:"syncDir"`
-	IngestedEnvelopes  int                  `json:"ingestedEnvelopes"`
-	IngestedTombstones int                  `json:"ingestedTombstones"`
-	PulledObjects      int                  `json:"pulledObjects"`
-	Conflicts          int                  `json:"conflicts"`
-	Watermark          uint64               `json:"watermark"`
-	Allowlist          []coresync.DataClass `json:"allowlist"`
-	Error              string               `json:"error,omitempty"`
+	Code               string                 `json:"code"`
+	SyncDir            string                 `json:"syncDir"`
+	IngestedEnvelopes  int                    `json:"ingestedEnvelopes"`
+	IngestedTombstones int                    `json:"ingestedTombstones"`
+	PulledObjects      int                    `json:"pulledObjects"`
+	Conflicts          int                    `json:"conflicts"`
+	Watermark          uint64                 `json:"watermark"`
+	Allowlist          []coresync.DataClass   `json:"allowlist"`
+	Diagnostics        []syncDiagnosticOutput `json:"diagnostics,omitempty"`
+	Error              string                 `json:"error,omitempty"`
+}
+
+type syncDiagnosticOutput struct {
+	Kind     string             `json:"kind"`
+	Class    coresync.DataClass `json:"class,omitempty"`
+	ObjectID string             `json:"objectId,omitempty"`
+	Message  string             `json:"message,omitempty"`
+}
+
+func syncDiagnosticsOutput(in []coresync.SyncDiagnostic) []syncDiagnosticOutput {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]syncDiagnosticOutput, 0, len(in))
+	for _, d := range in {
+		out = append(out, syncDiagnosticOutput{Kind: d.Kind, Class: d.Class, ObjectID: d.ObjectID, Message: d.Message})
+	}
+	return out
 }
 
 func runSyncCommand(stdout, stderr io.Writer, configDir string, jsonOutput bool, args []string) error {
@@ -373,36 +395,55 @@ func runSyncStatus(stdout, _ io.Writer, configDir string, jsonOutput bool, args 
 	if configured {
 		code = "ok"
 	}
+	deviceList := append([]internalsync.DeviceInfo(nil), inspection.Devices...)
+	if deviceList == nil {
+		deviceList = []internalsync.DeviceInfo{}
+	}
+	for i := range deviceList {
+		if deviceList[i].DeviceID == meta.DeviceID {
+			deviceList[i].Current = true
+			deviceList[i].Watermark = watermark
+		}
+	}
+	deviceCount := meta.Devices
+	if deviceCount == 0 {
+		deviceCount = len(deviceList)
+	}
 	out := syncStatusOutput{
-		Code:              code,
-		Configured:        configured,
-		Enabled:           configured && recoveryReady,
-		RecoveryReady:     recoveryReady,
-		Account:           coresync.RedactIdentifier(meta.AccountID),
-		DeviceID:          coresync.RedactIdentifier(meta.DeviceID),
-		Watermark:         watermark,
-		PendingUploads:    meta.PendingUploads,
-		PendingTombstones: meta.PendingTombstones,
-		Conflicts:         meta.Conflicts,
-		Devices:           meta.Devices,
-		SyncDir:           effectiveDir,
-		DirExists:         inspection.Exists,
-		EnvelopeFiles:     inspection.EnvelopeFiles,
-		TombstoneFiles:    inspection.TombstoneFiles,
-		Allowlist:         allowlist,
-		BlockedClasses:    []coresync.DataClass{coresync.Passwords, coresync.KeyManager},
+		Code:               code,
+		Configured:         configured,
+		Enabled:            configured && recoveryReady,
+		RecoveryReady:      recoveryReady,
+		Account:            coresync.RedactIdentifier(meta.AccountID),
+		DeviceID:           coresync.RedactIdentifier(meta.DeviceID),
+		Watermark:          watermark,
+		PendingUploads:     meta.PendingUploads,
+		PendingTombstones:  meta.PendingTombstones,
+		Conflicts:          meta.Conflicts,
+		Devices:            deviceCount,
+		DeviceList:         deviceList,
+		TombstoneWatermark: inspection.TombstoneWatermark,
+		Diagnostics:        syncDiagnosticsOutput(inspection.Diagnostics),
+		SyncDir:            effectiveDir,
+		DirExists:          inspection.Exists,
+		EnvelopeFiles:      inspection.EnvelopeFiles,
+		TombstoneFiles:     inspection.TombstoneFiles,
+		Allowlist:          allowlist,
+		BlockedClasses:     []coresync.DataClass{coresync.Passwords, coresync.KeyManager},
 	}
 	if jsonOutput {
 		return encodeJSON(stdout, out)
 	}
 	_, err = fmt.Fprintf(
 		stdout,
-		"configured=%t\tenabled=%t\trecovery_ready=%t\twatermark=%d\tconflicts=%d\tallowlist=%s\n",
+		"configured=%t\tenabled=%t\trecovery_ready=%t\twatermark=%d\ttombstone_watermark=%d\tconflicts=%d\tdevices=%d\tallowlist=%s\n",
 		out.Configured,
 		out.Enabled,
 		out.RecoveryReady,
 		out.Watermark,
+		out.TombstoneWatermark,
 		out.Conflicts,
+		out.Devices,
 		joinClasses(out.Allowlist),
 	)
 	return err
@@ -494,7 +535,7 @@ func runSyncDir(stdout, _ io.Writer, configDir string, jsonOutput bool, args []s
 			code = exitCodeProtocol
 			statusCode = "protocol_rejected"
 		}
-		out := syncRunOutput{Code: statusCode, SyncDir: dir, Allowlist: allowlist, Watermark: report.Watermark, Conflicts: report.ConflictCount}
+		out := syncRunOutput{Code: statusCode, SyncDir: dir, Allowlist: allowlist, Watermark: report.Watermark, Conflicts: report.ConflictCount, Diagnostics: syncDiagnosticsOutput(report.Diagnostics)}
 		if jsonOutput {
 			_ = encodeJSON(stdout, out)
 		}
@@ -510,6 +551,7 @@ func runSyncDir(stdout, _ io.Writer, configDir string, jsonOutput bool, args []s
 		Conflicts:          report.ConflictCount,
 		Watermark:          report.Watermark,
 		Allowlist:          report.AllowedClasses,
+		Diagnostics:        syncDiagnosticsOutput(report.Diagnostics),
 	}
 	if report.ConflictCount > 0 {
 		out.Code = "conflict_detected"

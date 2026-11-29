@@ -24,6 +24,8 @@ import (
 
 const defaultDirTransportMaxFileBytes = 16 * 1024 * 1024
 
+var ErrSyncPayloadTooLarge = errors.New("sync: payload exceeds shared-directory file limit")
+
 // DirTransportOptions configures a local-SQLite + shared-directory ciphertext
 // sync transport. The shared directory contains ONLY immutable signed
 // encrypted envelopes, signed tombstones, and signed public control records —
@@ -81,9 +83,12 @@ type SyncDevice = DeviceInfo
 // DirInspection holds read-only metadata gathered by inspecting a shared sync
 // directory without writing any files or creating directories.
 type DirInspection struct {
-	Exists         bool `json:"dirExists"`
-	EnvelopeFiles  int  `json:"envelopeFiles"`
-	TombstoneFiles int  `json:"tombstoneFiles"`
+	Exists             bool                      `json:"dirExists"`
+	EnvelopeFiles      int                       `json:"envelopeFiles"`
+	TombstoneFiles     int                       `json:"tombstoneFiles"`
+	TombstoneWatermark uint64                    `json:"tombstoneWatermark"`
+	Devices            []DeviceInfo              `json:"devices,omitempty"`
+	Diagnostics        []coresync.SyncDiagnostic `json:"diagnostics,omitempty"`
 }
 
 type dirDeviceRecord struct {
@@ -777,6 +782,121 @@ func (t *DirTransport) AcceptPairingTicket(ctx context.Context, ticket coresync.
 	return t.persistStatusLocked(ctx)
 }
 
+// RescueWithRecoveryCode initializes a completely new local replica from the
+// account's signed control records and recovery code. It is the last-resort
+// path for a device that has no paired-device ticket available. The recovery
+// code proves ownership of the account ADK, while every imported device key
+// still has to pass its Ed25519 signature check before it can authenticate an
+// envelope or tombstone.
+func (t *DirTransport) RescueWithRecoveryCode(ctx context.Context, recoveryCode string) error {
+	if t == nil {
+		return coresync.ErrStateStoreNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(recoveryCode) == "" {
+		return coresync.ErrStoreInvalidArgument
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.client == nil || t.store == nil || t.stateStore == nil {
+		return coresync.ErrStateStoreNil
+	}
+
+	// Read and verify all public device records before creating local account
+	// state. A malformed or foreign record cannot become a trust anchor.
+	entries, err := os.ReadDir(filepath.Join(t.syncDir, "control", "devices"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return coresync.ErrStoreAccountMissing
+		}
+		return err
+	}
+	records := make([]dirDeviceRecord, 0, len(entries))
+	bootstrapFound := false
+	for _, entry := range entries {
+		if entry.IsDir() || !isJSONArtifact(entry.Name()) {
+			continue
+		}
+		raw, readErr := readRegularFileLimited(filepath.Join(t.syncDir, "control", "devices", entry.Name()), t.maxFileBytes)
+		if readErr != nil {
+			continue
+		}
+		var rec dirDeviceRecord
+		if json.Unmarshal(raw, &rec) != nil || rec.AccountID != t.accountID || !rec.verify() {
+			continue
+		}
+		if safePathSegment(rec.DeviceID) != nil {
+			continue
+		}
+		if rec.Bootstrap {
+			bootstrapFound = true
+		}
+		records = append(records, rec)
+	}
+	if !bootstrapFound || len(records) == 0 {
+		return coresync.ErrStoreAccountMissing
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].DeviceID < records[j].DeviceID })
+
+	// A fresh private directory has no account credential. Generate a local
+	// credential and use it only to protect this replica's SQLite trust store.
+	// The recovery code, rather than this local credential, authorizes account
+	// data access.
+	cred, regErr := t.store.RegisterAccount(t.accountID)
+	if regErr != nil {
+		if !errors.Is(regErr, coresync.ErrStoreAccountExists) || len(t.localCred) != 32 {
+			return regErr
+		}
+		cred = append([]byte(nil), t.localCred...)
+	}
+	if err := t.client.LoginWithCredential(t.accountID, cred); err != nil {
+		return err
+	}
+	t.localCred = append([]byte(nil), cred...)
+
+	// Pair this device locally first, then import every signed public device
+	// record so historical envelopes and tombstones can be verified.
+	if err := t.client.PairDeviceWithCredential(); err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if err := t.store.PairDeviceWithCredential(t.accountID, rec.DeviceID, ed25519.PublicKey(rec.Ed25519Public), t.localCred); err != nil {
+			if errors.Is(err, coresync.ErrStoreDeviceRevoked) {
+				continue
+			}
+			return err
+		}
+		if err := t.store.SetX25519PublicKey(t.accountID, rec.DeviceID, rec.X25519Public, t.localCred); err != nil {
+			return err
+		}
+	}
+
+	if err := t.ingestRecoveryRecordsLocked(); err != nil {
+		return err
+	}
+	if err := t.client.ConfirmRecoveryCode(recoveryCode); err != nil {
+		return err
+	}
+	if err := t.publishDeviceRecordLocked(false); err != nil {
+		return err
+	}
+	if err := t.publishWrappedADKForTargetLocked(t.deviceID); err != nil {
+		return err
+	}
+	t.lastSyncAt = time.Now().UTC()
+	return t.persistStatusLocked(ctx)
+}
+
+// RecoverAccount is a descriptive alias for RescueWithRecoveryCode.
+func (t *DirTransport) RecoverAccount(ctx context.Context, recoveryCode string) error {
+	return t.RescueWithRecoveryCode(ctx, recoveryCode)
+}
+
 // StageLocalEdit marks an uncommitted local change so SyncOnce detects true
 // concurrent divergence instead of silently overwriting local state.
 func (t *DirTransport) StageLocalEdit(class coresync.DataClass, objectID string, payload []byte) error {
@@ -806,6 +926,9 @@ func (t *DirTransport) Upload(ctx context.Context, class coresync.DataClass, obj
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.maxFileBytes > 0 && int64(len(payload)) > t.maxFileBytes {
+		return ErrSyncPayloadTooLarge
+	}
 
 	if err := t.client.UploadClass(class, objectID, version, payload); err != nil {
 		return err
@@ -1050,26 +1173,98 @@ func InspectDirReadOnly(syncDir string) (DirInspection, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return DirInspection{}, errors.New("sync: sync dir is not a safe directory")
 	}
-	out := DirInspection{Exists: true}
-	for _, class := range coresync.Phase1SyncPlan().AllowedClasses() {
-		entries, readErr := os.ReadDir(filepath.Join(syncDir, "envelopes", string(class)))
-		if readErr != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() && isJSONArtifact(entry.Name()) {
+	out := DirInspection{Exists: true, Devices: []DeviceInfo{}, Diagnostics: []coresync.SyncDiagnostic{}}
+	// Count every envelope directory for an accurate offline inventory. Unknown
+	// classes are reported as diagnostics and are never treated as readable
+	// payloads by the transport.
+	if envelopeDirs, readErr := os.ReadDir(filepath.Join(syncDir, "envelopes")); readErr == nil {
+		for _, classDir := range envelopeDirs {
+			if !classDir.IsDir() {
+				continue
+			}
+			class := coresync.DataClass(classDir.Name())
+			entries, classErr := os.ReadDir(filepath.Join(syncDir, "envelopes", classDir.Name()))
+			if classErr != nil {
+				continue
+			}
+			for _, entry := range entries {
+				if entry.IsDir() || !isJSONArtifact(entry.Name()) {
+					continue
+				}
 				out.EnvelopeFiles++
+				if class == coresync.Passwords || class == coresync.KeyManager {
+					out.Diagnostics = append(out.Diagnostics, coresync.SyncDiagnostic{Kind: "forbidden_class", Class: class, Message: "forbidden sync class present in shared directory"})
+					continue
+				}
+				raw, rawErr := readRegularFileLimited(filepath.Join(syncDir, "envelopes", classDir.Name(), entry.Name()), defaultDirTransportMaxFileBytes)
+				if rawErr != nil {
+					out.Diagnostics = append(out.Diagnostics, coresync.SyncDiagnostic{Kind: "unreadable_envelope", Class: class, Message: "envelope could not be inspected"})
+					continue
+				}
+				env, parseErr := coresync.ParseEncryptedEnvelope(raw)
+				if parseErr != nil {
+					out.Diagnostics = append(out.Diagnostics, coresync.SyncDiagnostic{Kind: "invalid_envelope", Class: class, Message: "invalid encrypted envelope"})
+					continue
+				}
+				if env.Class != class || !isKnownInspectionClass(env.Class) {
+					out.Diagnostics = append(out.Diagnostics, coresync.SyncDiagnostic{Kind: "unsupported_class", Class: env.Class, ObjectID: env.ObjectID, Message: "unknown data class is ignored"})
+				}
 			}
 		}
 	}
+	deviceDir := filepath.Join(syncDir, "control", "devices")
+	entries, readErr := os.ReadDir(deviceDir)
+	if readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !isJSONArtifact(entry.Name()) {
+				continue
+			}
+			raw, rawErr := readRegularFileLimited(filepath.Join(deviceDir, entry.Name()), defaultDirTransportMaxFileBytes)
+			if rawErr != nil {
+				continue
+			}
+			var rec dirDeviceRecord
+			if json.Unmarshal(raw, &rec) != nil || !rec.verify() || strings.TrimSpace(rec.AccountID) == "" {
+				continue
+			}
+			out.Devices = append(out.Devices, DeviceInfo{DeviceID: rec.DeviceID, Fingerprint: coresync.PairingFingerprint(ed25519.PublicKey(rec.Ed25519Public))})
+		}
+	}
+	sort.Slice(out.Devices, func(i, j int) bool { return out.Devices[i].DeviceID < out.Devices[j].DeviceID })
 	if entries, readErr := os.ReadDir(filepath.Join(syncDir, "tombstones")); readErr == nil {
 		for _, entry := range entries {
-			if !entry.IsDir() && isJSONArtifact(entry.Name()) {
-				out.TombstoneFiles++
+			if entry.IsDir() || !isJSONArtifact(entry.Name()) {
+				continue
+			}
+			out.TombstoneFiles++
+			raw, rawErr := readRegularFileLimited(filepath.Join(syncDir, "tombstones", entry.Name()), defaultDirTransportMaxFileBytes)
+			if rawErr != nil {
+				continue
+			}
+			var tomb coresync.Tombstone
+			if json.Unmarshal(raw, &tomb) != nil {
+				out.Diagnostics = append(out.Diagnostics, coresync.SyncDiagnostic{Kind: "invalid_tombstone", Message: "invalid tombstone record"})
+				continue
+			}
+			seq := tomb.Sequence
+			if seq == 0 {
+				seq, _ = strconv.ParseUint(strings.TrimSuffix(entry.Name(), ".json"), 10, 64)
+			}
+			if seq > out.TombstoneWatermark {
+				out.TombstoneWatermark = seq
 			}
 		}
 	}
 	return out, nil
+}
+
+func isKnownInspectionClass(class coresync.DataClass) bool {
+	for _, item := range coresync.DefaultSyncPlan().Items() {
+		if item.Class == class {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *DirTransport) validateClass(class coresync.DataClass) error {
