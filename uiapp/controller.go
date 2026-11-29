@@ -107,6 +107,7 @@ type Options struct {
 	WorkPool             *runtimecoord.WorkPool
 	Telemetry            *telemetry.Collector
 	CaptureAssets        *storage.CaptureAssetStore
+	Annotations          *storage.AnnotationStore
 	Recorder             capture.Recorder
 	DBPool               *storage.DBPool
 	MediaDir             string
@@ -181,6 +182,8 @@ type uiViewState struct {
 	pointerArmedPos ui.Point
 	lastPointerPos  ui.Point
 	pointerPosKnown bool
+	// assetLibrary is the lightweight Pocket/View/Board state owned by this controller.
+	assetLibrary assetLibraryState
 }
 
 type selectionInputMode uint8
@@ -314,6 +317,7 @@ type AppController struct {
 	workPool             *runtimecoord.WorkPool
 	telemetry            *telemetry.Collector
 	captureAssets        *storage.CaptureAssetStore
+	annotations          *storage.AnnotationStore
 	recorder             capture.Recorder
 	dbPool               *storage.DBPool
 	mediaDir             string
@@ -578,6 +582,7 @@ func NewAppController(opts Options) *AppController {
 		workPool:                 opts.WorkPool,
 		telemetry:                opts.Telemetry,
 		captureAssets:            opts.CaptureAssets,
+		annotations:              opts.Annotations,
 		recorder:                 opts.Recorder,
 		dbPool:                   opts.DBPool,
 		mediaDir:                 opts.MediaDir,

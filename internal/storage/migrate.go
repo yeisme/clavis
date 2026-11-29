@@ -30,8 +30,9 @@ const (
 const (
 	// AppSchemaVersion is the current PRAGMA user_version for the shared app database
 	// (clipboard_items + copy_count + overflow text metadata + FTS5/trigram + capture_assets +
-	// learning/frecency/prompt/usage tables + entity_annotations + ai_conversations + ai_conversation_turns).
-	AppSchemaVersion = 5
+	// learning/frecency/prompt/usage tables + entity_annotations + ai_conversations + ai_conversation_turns +
+	// asset pockets, board nodes, and OCR FTS).
+	AppSchemaVersion = 6
 	// SyncSchemaVersion is the current PRAGMA user_version for the sync database.
 	SyncSchemaVersion = 1
 	// DeviceStateSchemaVersion is the current PRAGMA user_version for the non-secret device state DB.
@@ -493,6 +494,52 @@ func ValidateSchema(ctx context.Context, db *sqlite.DB, kind DBKind, version int
 				}
 			}
 		}
+		if version >= 6 {
+			for _, tbl := range []string{"asset_pockets", "pocket_items", "canvas_nodes", "capture_assets_fts"} {
+				if _, ok := tableSet[tbl]; !ok {
+					return fmt.Errorf("%w: missing app v6 table %q", ErrIntegrityFailed, tbl)
+				}
+			}
+			caCols, err := tableColumns(ctx, db, "capture_assets")
+			if err != nil {
+				return err
+			}
+			for _, col := range []string{"ocr_text", "ocr_status", "ocr_engine", "ocr_updated_at_ns", "tags_json"} {
+				if _, ok := caCols[col]; !ok {
+					return fmt.Errorf("%w: capture_assets missing column %q for v%d", ErrIntegrityFailed, col, version)
+				}
+			}
+			for tbl, cols := range map[string][]string{
+				"asset_pockets": {"id", "name", "color", "created_at_ns", "updated_at_ns", "is_archived"},
+				"pocket_items":  {"pocket_id", "asset_id", "added_at_ns"},
+				"canvas_nodes":  {"id", "asset_id", "x", "y", "width", "height", "z_index", "state", "created_at_ns", "updated_at_ns"},
+			} {
+				got, err := tableColumns(ctx, db, tbl)
+				if err != nil {
+					return err
+				}
+				for _, col := range cols {
+					if _, ok := got[col]; !ok {
+						return fmt.Errorf("%w: %s missing column %q for v%d", ErrIntegrityFailed, tbl, col, version)
+					}
+				}
+			}
+			v6IdxRows, err := db.Query(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_asset_pockets_order','idx_pocket_items_asset','idx_canvas_nodes_asset','idx_capture_assets_ocr_status')`)
+			if err != nil {
+				return fmt.Errorf("inspect v6 indexes: %w", err)
+			}
+			v6IdxSet := make(map[string]struct{}, len(v6IdxRows.Values))
+			for _, r := range v6IdxRows.Values {
+				if n := str(r, 0); n != "" {
+					v6IdxSet[n] = struct{}{}
+				}
+			}
+			for _, reqIdx := range []string{"idx_asset_pockets_order", "idx_pocket_items_asset", "idx_canvas_nodes_asset", "idx_capture_assets_ocr_status"} {
+				if _, ok := v6IdxSet[reqIdx]; !ok {
+					return fmt.Errorf("%w: missing app v6 index %q", ErrIntegrityFailed, reqIdx)
+				}
+			}
+		}
 		return nil
 
 	case DBKindDeviceState:
@@ -602,6 +649,20 @@ func runMigrationChain(ctx context.Context, db *sqlite.DB, kind DBKind, from, to
 				stmts = append(stmts, v5Stmts...)
 				applied = append(applied, "app:v4->v5")
 				if err := maybeFail(opts, "app.v4_to_v5.after_version"); err != nil {
+					postErr = err
+					stmts = append(stmts, failpointAbortStatement())
+				}
+			case 5:
+				if err := maybeFail(opts, "app.v5_to_v6.before_ddl"); err != nil {
+					return nil, fmt.Errorf("%w: %v", ErrMigrationFailed, err)
+				}
+				v6Stmts, err := appV5ToV6Statements(ctx, db)
+				if err != nil {
+					return nil, err
+				}
+				stmts = append(stmts, v6Stmts...)
+				applied = append(applied, "app:v5->v6")
+				if err := maybeFail(opts, "app.v5_to_v6.after_version"); err != nil {
 					postErr = err
 					stmts = append(stmts, failpointAbortStatement())
 				}
@@ -897,6 +958,81 @@ func appV4ToV5Statements(ctx context.Context, db *sqlite.DB, creatingTableEarlie
 	return stmts, nil
 }
 
+func appV5ToV6Statements(ctx context.Context, db *sqlite.DB) ([]sqlite.Statement, error) {
+	cols, err := tableColumns(ctx, db, "capture_assets")
+	if err != nil {
+		return nil, err
+	}
+	creatingTableEarlier := len(cols) == 0
+	var stmts []sqlite.Statement
+	for _, col := range [][2]string{
+		{"ocr_text", "TEXT NOT NULL DEFAULT ''"},
+		{"ocr_status", "TEXT NOT NULL DEFAULT 'none'"},
+		{"ocr_engine", "TEXT NOT NULL DEFAULT ''"},
+		{"ocr_updated_at_ns", "INTEGER NOT NULL DEFAULT 0"},
+		{"tags_json", "TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		if creatingTableEarlier {
+			stmts = append(stmts, sqlite.Statement{SQL: "ALTER TABLE capture_assets ADD COLUMN " + col[0] + " " + col[1]})
+		} else if _, exists := cols[col[0]]; !exists {
+			stmts = append(stmts, sqlite.Statement{SQL: "ALTER TABLE capture_assets ADD COLUMN " + col[0] + " " + col[1]})
+		}
+	}
+	stmts = append(stmts,
+		sqlite.Statement{SQL: `CREATE TABLE IF NOT EXISTS asset_pockets (
+			id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '',
+			created_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL,
+			is_archived INTEGER NOT NULL DEFAULT 0
+		)`},
+		sqlite.Statement{SQL: `CREATE INDEX IF NOT EXISTS idx_asset_pockets_order ON asset_pockets(is_archived ASC, updated_at_ns DESC, id ASC)`},
+		sqlite.Statement{SQL: `CREATE TABLE IF NOT EXISTS pocket_items (
+			pocket_id TEXT NOT NULL, asset_id TEXT NOT NULL, added_at_ns INTEGER NOT NULL,
+			PRIMARY KEY (pocket_id, asset_id),
+			FOREIGN KEY(pocket_id) REFERENCES asset_pockets(id) ON DELETE CASCADE,
+			FOREIGN KEY(asset_id) REFERENCES capture_assets(id) ON DELETE CASCADE
+		)`},
+		sqlite.Statement{SQL: `CREATE INDEX IF NOT EXISTS idx_pocket_items_asset ON pocket_items(asset_id, added_at_ns DESC)`},
+		sqlite.Statement{SQL: `CREATE TABLE IF NOT EXISTS canvas_nodes (
+			id TEXT PRIMARY KEY, asset_id TEXT NOT NULL UNIQUE,
+			x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0,
+			width REAL NOT NULL DEFAULT 240, height REAL NOT NULL DEFAULT 180,
+			z_index INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'visible',
+			created_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL,
+			FOREIGN KEY(asset_id) REFERENCES capture_assets(id) ON DELETE CASCADE
+		)`},
+		sqlite.Statement{SQL: `CREATE INDEX IF NOT EXISTS idx_canvas_nodes_asset ON canvas_nodes(asset_id)`},
+		sqlite.Statement{SQL: `CREATE INDEX IF NOT EXISTS idx_capture_assets_ocr_status ON capture_assets(ocr_status, ocr_updated_at_ns DESC)`},
+		sqlite.Statement{SQL: `CREATE VIRTUAL TABLE IF NOT EXISTS capture_assets_fts USING fts5(
+			ocr_text, kind, mime, file_path, tags_json,
+			content='capture_assets', content_rowid='rowid'
+		)`},
+		sqlite.Statement{SQL: `CREATE TRIGGER IF NOT EXISTS capture_assets_fts_ai AFTER INSERT ON capture_assets
+			WHEN lower(new.file_path) NOT LIKE '%vault%' AND lower(new.file_path) NOT LIKE '%vault_secrets.enc%' BEGIN
+			INSERT INTO capture_assets_fts(rowid, ocr_text, kind, mime, file_path, tags_json)
+			VALUES (new.rowid, new.ocr_text, new.kind, new.mime, new.file_path, new.tags_json);
+		END`},
+		sqlite.Statement{SQL: `CREATE TRIGGER IF NOT EXISTS capture_assets_fts_ad AFTER DELETE ON capture_assets
+			WHEN lower(old.file_path) NOT LIKE '%vault%' AND lower(old.file_path) NOT LIKE '%vault_secrets.enc%' BEGIN
+			INSERT INTO capture_assets_fts(capture_assets_fts, rowid, ocr_text, kind, mime, file_path, tags_json)
+			VALUES ('delete', old.rowid, old.ocr_text, old.kind, old.mime, old.file_path, old.tags_json);
+		END`},
+		sqlite.Statement{SQL: `CREATE TRIGGER IF NOT EXISTS capture_assets_fts_au AFTER UPDATE OF ocr_text, kind, mime, file_path, tags_json ON capture_assets
+			WHEN lower(old.file_path) NOT LIKE '%vault%' AND lower(old.file_path) NOT LIKE '%vault_secrets.enc%'
+			   OR lower(new.file_path) NOT LIKE '%vault%' AND lower(new.file_path) NOT LIKE '%vault_secrets.enc%' BEGIN
+			INSERT INTO capture_assets_fts(capture_assets_fts, rowid, ocr_text, kind, mime, file_path, tags_json)
+			VALUES ('delete', old.rowid, old.ocr_text, old.kind, old.mime, old.file_path, old.tags_json);
+			INSERT INTO capture_assets_fts(rowid, ocr_text, kind, mime, file_path, tags_json)
+			VALUES (new.rowid, new.ocr_text, new.kind, new.mime, new.file_path, new.tags_json);
+		END`},
+		sqlite.Statement{SQL: `INSERT INTO capture_assets_fts(capture_assets_fts) VALUES ('rebuild')`},
+		sqlite.Statement{SQL: `INSERT INTO capture_assets_fts(capture_assets_fts, rowid, ocr_text, kind, mime, file_path, tags_json)
+			SELECT 'delete', rowid, ocr_text, kind, mime, file_path, tags_json FROM capture_assets
+			WHERE lower(file_path) LIKE '%vault%' OR lower(file_path) LIKE '%vault_secrets.enc%'`},
+		sqlite.Statement{SQL: `PRAGMA user_version = 6`},
+	)
+	return stmts, nil
+}
+
 func syncV0ToV1Statements() []sqlite.Statement {
 	return []sqlite.Statement{
 		{SQL: `CREATE TABLE IF NOT EXISTS sync_accounts (account_id TEXT PRIMARY KEY, credential BLOB NOT NULL, sequence INTEGER NOT NULL DEFAULT 0)`},
@@ -924,7 +1060,7 @@ type columnInfo struct {
 func tableColumns(ctx context.Context, db *sqlite.DB, table string) (map[string]columnInfo, error) {
 	// Strict whitelist prevents any SQL injection through PRAGMA table_info.
 	switch table {
-	case "clipboard_items", "sync_device_state", "entity_annotations", "ai_conversations", "ai_conversation_turns", "capture_assets":
+	case "clipboard_items", "sync_device_state", "entity_annotations", "ai_conversations", "ai_conversation_turns", "capture_assets", "asset_pockets", "pocket_items", "canvas_nodes":
 	default:
 		return nil, fmt.Errorf("%w: unexpected table inspection %q", ErrIntegrityFailed, table)
 	}

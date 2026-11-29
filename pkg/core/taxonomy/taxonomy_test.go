@@ -171,6 +171,9 @@ func TestParseFilterQueryAndMatches(t *testing.T) {
 	if qSimple.Matches("Claude Refactor", []string{"review"}, true, map[string]string{"provider": "codex"}) {
 		t.Fatal("missing free text should reject entity")
 	}
+	if pocket := ParseFilterQuery("pocket:Research"); pocket.Facets["pocket"] != "research" {
+		t.Fatalf("pocket facet = %+v", pocket.Facets)
+	}
 }
 
 func TestAttributeKinds(t *testing.T) {
