@@ -159,6 +159,30 @@ func (s *AssetLibraryStore) AddToPocket(ctx context.Context, pocketID, assetID s
 	return err
 }
 
+// AddManyToPocket links a batch of assets in one caller-visible operation.
+// AddToPocket remains the idempotent primitive so existing databases and
+// callers retain the same validation and duplicate semantics.
+func (s *AssetLibraryStore) AddManyToPocket(ctx context.Context, pocketID string, assetIDs []string) (int, error) {
+	if err := s.ensure(); err != nil {
+		return 0, err
+	}
+	added := 0
+	var firstErr error
+	for _, assetID := range assetIDs {
+		if err := s.AddToPocket(ctx, pocketID, assetID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		added++
+	}
+	if firstErr != nil && added == 0 {
+		return 0, firstErr
+	}
+	return added, nil
+}
+
 func (s *AssetLibraryStore) RemoveFromPocket(ctx context.Context, pocketID, assetID string) error {
 	if err := s.ensure(); err != nil {
 		return err
@@ -260,6 +284,51 @@ func (s *AssetLibraryStore) ListCanvasNodes(ctx context.Context, state string) (
 	return out, nil
 }
 
+// IndexDominantColor computes and stores only the color family and hex value
+// as metadata tags. The source image remains at its original local path.
+func (s *AssetLibraryStore) IndexDominantColor(ctx context.Context, assetID, filePath string) (DominantColor, error) {
+	if err := s.ensure(); err != nil {
+		return DominantColor{}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	assetID = strings.TrimSpace(assetID)
+	if assetID == "" {
+		return DominantColor{}, fmt.Errorf("asset ID is required")
+	}
+	colorSummary, err := ExtractDominantColor(filePath)
+	if err != nil {
+		return DominantColor{}, err
+	}
+	rows, err := s.pool.QueryRead(ctx, "capture_assets.color_tags", `SELECT tags_json FROM capture_assets WHERE id=?`, assetID)
+	if err != nil {
+		return DominantColor{}, err
+	}
+	if len(rows.Values) == 0 {
+		return DominantColor{}, fmt.Errorf("asset %q not found", assetID)
+	}
+	var tags []string
+	_ = json.Unmarshal([]byte(str(rows.Values[0], 0)), &tags)
+	filtered := make([]string, 0, len(tags)+2)
+	for _, tag := range tags {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(tag)), "color:") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(tag)), "color-hex:") {
+			continue
+		}
+		filtered = append(filtered, tag)
+	}
+	filtered = append(filtered, "color:"+colorSummary.Family, "color-hex:"+DominantColorHex(colorSummary))
+	filtered = sortedColorTags(filtered)
+	raw, err := json.Marshal(filtered)
+	if err != nil {
+		return DominantColor{}, err
+	}
+	if _, err := s.pool.ExecWrite(ctx, "capture_assets.color_tags", `UPDATE capture_assets SET tags_json=? WHERE id=?`, string(raw), assetID); err != nil {
+		return DominantColor{}, err
+	}
+	return colorSummary, nil
+}
+
 // Search parses taxonomy predicates and uses capture_assets_fts for free text/OCR terms.
 // Annotation tags and favorites remain metadata-only and are evaluated after the indexed query.
 func (s *AssetLibraryStore) Search(ctx context.Context, raw string, limit int) ([]CaptureAsset, error) {
@@ -272,7 +341,8 @@ func (s *AssetLibraryStore) Search(ctx context.Context, raw string, limit int) (
 	if limit <= 0 {
 		limit = 100
 	}
-	q := taxonomy.ParseFilterQuery(raw)
+	colorFamily, searchRaw := colorFilterAndQuery(raw)
+	q := taxonomy.ParseFilterQuery(searchRaw)
 	selectSQL := `SELECT DISTINCT ca.id,ca.kind,ca.file_path,ca.thumb_path,ca.mime,ca.width,ca.height,ca.duration_ms,ca.byte_size,ca.pinned,ca.created_at_ns,ca.ocr_text,ca.ocr_status,ca.ocr_engine,ca.ocr_updated_at_ns,ca.tags_json,COALESCE(ea.tags_json,'[]'),COALESCE(ea.custom_title,''),COALESCE(ea.notes,''),COALESCE(ea.is_favorite,0),COALESCE(ap.id,'') FROM capture_assets ca LEFT JOIN entity_annotations ea ON ea.entity_kind='` + AnnotationKindAsset + `' AND ea.entity_key=ca.id LEFT JOIN pocket_items pi ON pi.asset_id=ca.id LEFT JOIN asset_pockets ap ON ap.id=pi.pocket_id`
 	where := []string{}
 	args := []any{}
@@ -309,7 +379,13 @@ func (s *AssetLibraryStore) Search(ctx context.Context, raw string, limit int) (
 		selectSQL += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	selectSQL += ` ORDER BY ca.pinned DESC, ca.created_at_ns DESC, ca.id ASC LIMIT ?`
-	args = append(args, limit)
+	if colorFamily != "" {
+		// Pull a wider deterministic window before applying local color fallback
+		// for assets indexed before color metadata was introduced.
+		args = append(args, limit*4)
+	} else {
+		args = append(args, limit)
+	}
 	rows, err := s.pool.QueryRead(ctx, "capture_assets.search", selectSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search capture assets: %w", err)
@@ -331,9 +407,53 @@ func (s *AssetLibraryStore) Search(ctx context.Context, raw string, limit int) (
 		if !q.Matches(strings.Join([]string{asset.OCRText, asset.FilePath, customTitle, notes}, " "), tags, favorite, map[string]string{"kind": asset.Kind, "pocket": pocketName(s, ctx, asset.PocketID)}) {
 			continue
 		}
+		if colorFamily != "" && !assetMatchesColorFamily(asset, colorFamily) {
+			continue
+		}
 		out = append(out, asset)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
+}
+
+// FilterByColor is the explicit API used by palette/filter controls. It shares
+// Search's stable ordering and offline fallback for pre-indexed assets.
+func (s *AssetLibraryStore) FilterByColor(ctx context.Context, family string, limit int) ([]CaptureAsset, error) {
+	family = strings.TrimSpace(strings.ToLower(family))
+	if family == "" {
+		return s.Search(ctx, "", limit)
+	}
+	return s.Search(ctx, "color:"+family, limit)
+}
+
+func colorFilterAndQuery(raw string) (string, string) {
+	parts := strings.Fields(raw)
+	kept := make([]string, 0, len(parts))
+	family := ""
+	for _, part := range parts {
+		lower := strings.ToLower(strings.TrimSpace(part))
+		if strings.HasPrefix(lower, "color:") {
+			family = strings.TrimSpace(strings.TrimPrefix(lower, "color:"))
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return family, strings.Join(kept, " ")
+}
+
+func assetMatchesColorFamily(asset CaptureAsset, family string) bool {
+	for _, tag := range asset.Tags {
+		if strings.EqualFold(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "color:"), family) && strings.HasPrefix(strings.ToLower(strings.TrimSpace(tag)), "color:") {
+			return true
+		}
+	}
+	if asset.FilePath == "" {
+		return false
+	}
+	colorSummary, err := ExtractDominantColor(asset.FilePath)
+	return err == nil && MatchesColorFamily(colorSummary, family)
 }
 
 func pocketName(s *AssetLibraryStore, ctx context.Context, id string) string {

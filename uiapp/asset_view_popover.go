@@ -51,6 +51,35 @@ func (a *AppController) renderAssetViewPopover(c *ui.Context, theme *ui.Theme, s
 				a.ToggleAssetLibraryMetadata()
 			}
 		})
+		ui.Row(c).FillWidth().Wrap().Gap(space2).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, i18n.T("assets.library.color_filter")).FontSize(typeMicro).TextColor(theme.TextMuted)
+			for _, family := range []string{"", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gray", "black", "white"} {
+				f := family
+				label := f
+				if f == "" {
+					label = i18n.T("assets.library.color_all")
+				}
+				button := ui.Button(c, label).Key("asset-color:"+f).Padding(space2, space4)
+				if (f == "" && !strings.Contains(snap.Query, "color:")) || strings.Contains(snap.Query, "color:"+f) {
+					button.Background(theme.Accent.Alpha(alphaSubtle)).TextColor(accentInk(theme, surfaceBase(theme)))
+				} else {
+					button.Background(theme.Surface).Border(space1, hairline(theme))
+				}
+				if button.Clicked() {
+					query := snap.Query
+					parts := make([]string, 0, len(strings.Fields(query)))
+					for _, part := range strings.Fields(query) {
+						if !strings.HasPrefix(strings.ToLower(part), "color:") {
+							parts = append(parts, part)
+						}
+					}
+					if f != "" {
+						parts = append(parts, "color:"+f)
+					}
+					a.SetAssetLibraryQuery(strings.Join(parts, " "))
+				}
+			}
+		})
 		if snap.View == AssetViewCanvas {
 			a.renderAssetBoardView(c, theme, snap)
 			return
@@ -91,6 +120,13 @@ func (a *AppController) renderAssetCard(c *ui.Context, theme *ui.Theme, snap Ass
 			}
 			if strings.TrimSpace(asset.OCRText) != "" {
 				ui.Text(c, asset.OCRText).FontSize(typeMeta).TextColor(theme.TextMuted).SingleLine()
+			}
+			if snap.SelectedPocket != "" {
+				if ui.Button(c, i18n.T("assets.library.add_to_pocket")).Key("asset-card-add:"+asset.ID).Padding(space2, space6).Clicked() {
+					if err := a.AddAssetToPocket(a.lifeCtx(), snap.SelectedPocket, asset.ID); err != nil {
+						a.ShowToastOrHUD(err.Error())
+					}
+				}
 			}
 		})
 	})
