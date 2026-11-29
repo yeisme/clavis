@@ -867,7 +867,7 @@ func (a *desktopApp) start() {
 		Content:   ui.View(controller.ConsoleView),
 	}, consoleSpec))
 	a.bindSurface(consoleWin, consoleSpec, uiapp.SurfaceHooks{
-		Dismiss: consoleWin.Hide, RestoreFocus: a.restorePreviousAppFocus,
+		Dismiss: consoleWin.Hide, ClearTransient: controller.ClearConsoleTransient, RestoreFocus: a.restorePreviousAppFocus,
 	})
 
 	onboardingSpec := surfaceSpec(740, uiapp.SurfaceElevationFlat, mygo.VibrancyNone, uiapp.DismissExplicit, uiapp.FocusPreviousApp)

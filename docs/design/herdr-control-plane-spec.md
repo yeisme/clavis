@@ -57,7 +57,7 @@ Every write operation on `HerdrController` enforces explicit safety invariants:
 2. `HerdrController.SendPrompt` rejects `req.Confirmed == false` with `code = "confirmation_required"`, `Retryable = false`.
 3. Rejects empty/NUL payloads, unsafe target identifiers, and secret-bearing prompts before spawning any command.
 4. Re-queries live `herdr agent list` immediately before dispatch and verifies `target` matches a live `PaneID`, `Name`, or `AgentSession.Value` (`target_not_found` if vanished).
-5. Executes `herdr agent send <target> --message <msg>` (2500ms timeout), disarms `confirmArmed`, and calls `ForceRefreshAgentOutput(target)` on success.
+5. Probes `herdr status` plus the 0.9.5 `herdr agent` grammar with a short TTL cache before dispatch. Herdr 0.9.5 accepts `herdr agent prompt <target> <text>` and does not accept `--` before prompt text, so a text beginning with `-` fails closed as `prompt_leading_dash` without spawning a command. A confirmed prompt executes `herdr agent prompt <target> <text>` (2500ms timeout), disarms `confirmArmed`, and calls `ForceRefreshAgentOutput(target)` on success.
 
 ### 4.3 Unified Secret Screening (`containsSendSecret`)
 - Combines `sanitize.go`'s `secretRE` with `sendSecretPattern` covering:
@@ -71,16 +71,16 @@ Every write operation on `HerdrController` enforces explicit safety invariants:
 - `isUnsafeCLIIdentifier(v)` additionally rejects `\r` and `\n`.
 - Applied across `FocusPane` (`paneID`), `FocusWorkspace` (`workspaceID`), `RenameAgent` (`target`, `cleanName`, max 40 runes), `SendPrompt` (`target`, plus NUL check on `msg`), `StartAgent` (`workspace`, `name`), and `WaitState` (`target`, `state`).
 
-### 4.5 6-CLI Start Allowlist (`StartAgent`)
-- `allowedHerdrAgentCLIs` permits **only**: `claude`, `codex`, `pi`, `agy`, `gemini`, `opencode`.
-- Any other CLI value is rejected with `code = "disallowed_agent_cli"`. Dispatches `herdr agent start --agent <cli> [--workspace <ws>] [--name <name>]` (3s timeout).
+### 4.5 Existing-Pane Start Contract (`StartAgent`)
+- Herdr 0.9.5 requires `herdr agent start <name> --kind <KIND> --pane <ID>` against an existing interactive pane.
+- Clavis 1.0 does not own the pane-creation step, so `StartAgent` is disabled and returns `StateFailed`, `code = "herdr_start_requires_pane"`, `Retryable = false`. The two-step launch flow is reserved for 1.1.
 
 ### 4.6 `StateUnknown` Non-Retryable Contract
 - Every control operation returns `host.OperationResult{State, Code, Message, ObservedAt, Retryable}`:
-  - `SendPrompt`: any execution error or timeout after `herdr agent send` begins returns `StateUnknown` (`send_outcome_unknown`, `Retryable: false`) because delivery to the terminal cannot be proven absent — automatic retries are strictly prohibited.
-  - `FocusPane`, `FocusWorkspace`, `RenameAgent`, `WaitState`: `context.DeadlineExceeded` maps to `StateUnknown` (`Retryable: false`).
+  - `SendPrompt`: `ExitCode() == 2` or an untyped command error falls back to `StateFailed` (`herdr_cli_contract`, `Retryable: false`) with an upgrade instruction. An exit-1 JSON error with `code = "timeout"` or `"agent_prompt_stalled"` maps to `StateUnknown`, `Retryable: false`. Other server errors map to `StateFailed`; context timeouts remain `StateUnknown`.
+  - `WaitState`: uses `herdr agent wait <target> --until <S> --timeout <milliseconds>`. The same exit/error classification applies, and `context.DeadlineExceeded` maps to `StateUnknown` (`Retryable: false`).
   - UI refresh checks `agentRefreshRetryable()` (`result.Retryable && result.State != host.StateUnknown`) and prompts manual refresh on unknown outcomes.
-- `WatchHerdrAgentCompletion` runs `herdr agent wait <target> --state idle --timeout 45` under `runtimecoord.AgentWait` (60s outer cap, deduplicated per target in `watching map[string]bool`) and notifies via HUD + refresh upon completion.
+- `WatchHerdrAgentCompletion` runs `herdr agent wait <target> --until idle --timeout 45000` under `runtimecoord.AgentWait` (60s outer cap, deduplicated per target in `watching map[string]bool`) and notifies via HUD + refresh upon completion.
 
 ---
 

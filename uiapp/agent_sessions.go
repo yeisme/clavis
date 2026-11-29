@@ -278,6 +278,7 @@ func (c *AppController) refreshAgentSessions() {
 		CodexReader:   codexReader,
 		HerdrExecutor: herdrExec,
 	})
+	sessions = normalizeHerdrSessions(sessions)
 	if lifeCtx.Err() != nil {
 		c.agentMu.Lock()
 		c.agentRefreshStarted = false
@@ -353,6 +354,7 @@ func agentStatusMessage(result host.OperationResult) string {
 }
 
 func agentOperationResult(sessions []agentsession.Session, diagnostics []agentsession.Diagnostic, hadCache bool) host.OperationResult {
+	diagnostics = agentDiagnosticsForUI(diagnostics)
 	result := host.OperationResult{State: host.StateReady, ObservedAt: time.Now()}
 	if len(diagnostics) == 0 {
 		return result
@@ -368,11 +370,29 @@ func agentOperationResult(sessions []agentsession.Session, diagnostics []agentse
 	return result
 }
 
+// agentDiagnosticsForUI drops best-effort Herdr workspace metadata failures.
+// Agent panes remain actionable when only the optional workspace list failed,
+// so the Agent tab must not turn that condition into a degraded source row.
+func agentDiagnosticsForUI(diagnostics []agentsession.Diagnostic) []agentsession.Diagnostic {
+	filtered := make([]agentsession.Diagnostic, 0, len(diagnostics))
+	for _, diagnostic := range diagnostics {
+		if strings.EqualFold(strings.TrimSpace(diagnostic.Provider), "herdr.workspace") {
+			continue
+		}
+		filtered = append(filtered, diagnostic)
+	}
+	return filtered
+}
+
 func agentOperationResultUnknown() host.OperationResult {
 	return host.OperationResult{State: host.StateUnknown, ObservedAt: time.Now(), Retryable: false}
 }
 
 func agentDiagnosticSummary(diagnostics []agentsession.Diagnostic) string {
+	diagnostics = agentDiagnosticsForUI(diagnostics)
+	if len(diagnostics) == 0 {
+		return ""
+	}
 	zh := i18n.IsChinese()
 	providers := make([]string, 0, len(diagnostics))
 	for _, diagnostic := range diagnostics {
@@ -393,7 +413,7 @@ func agentDiagnosticSummary(diagnostics []agentsession.Diagnostic) string {
 func (c *AppController) cachedAgentData() ([]agentsession.Session, []agentsession.Diagnostic) {
 	c.agentMu.RLock()
 	defer c.agentMu.RUnlock()
-	return append([]agentsession.Session(nil), c.agentSessions...), append([]agentsession.Diagnostic(nil), c.agentDiagnostics...)
+	return append([]agentsession.Session(nil), c.agentSessions...), agentDiagnosticsForUI(c.agentDiagnostics)
 }
 
 func (c *AppController) agentRefreshing() bool {
@@ -516,6 +536,7 @@ func agentItems(sessions []agentsession.Session, diagnostics []agentsession.Diag
 
 func agentItemsForResult(sessions []agentsession.Session, diagnostics []agentsession.Diagnostic, query string, result host.OperationResult) []engine.OmniboxItem {
 	zh := i18n.IsChinese()
+	diagnostics = agentDiagnosticsForUI(diagnostics)
 	trimmed := strings.TrimSpace(query)
 	if strings.HasPrefix(trimmed, "/") {
 		rest := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "/")))
@@ -548,7 +569,7 @@ func agentItemsForResult(sessions []agentsession.Session, diagnostics []agentses
 			continue
 		}
 		subtitle := fmt.Sprintf("%s · %s", agentStatusLabel(session.Status), agentRelativeTime(session.LastActivityAt, time.Now()))
-		if ws := safeAgentWorkspaceLabel(session); ws != "" {
+		if ws := agentWhere(session); ws != "" {
 			subtitle = ws + " · " + subtitle
 		}
 		if session.PendingReview {
@@ -663,10 +684,7 @@ func (c *AppController) focusAgentSession(session agentsession.Session) {
 			return
 		}
 		if focusErr != nil || result.State == host.StateFailed {
-			message := agentsession.SanitizeDiagnosticText(result.Message)
-			if message == "" {
-				message = pickLang(zh, "无法直接跳转", "cannot jump directly")
-			}
+			message := agentControlMessage(result, focusErr)
 			c.ShowToastOrHUD(pickLang(zh,
 				"已复制会话 ID（"+message+"）",
 				"Copied session ID ("+message+")",
@@ -765,45 +783,16 @@ func (c *AppController) agentItemAction(item engine.OmniboxItem) bool {
 	return true
 }
 
+// syncAgentQuickJumpTargets publishes the live Herdr workspaces and panes to
+// Quick Jump (#). buildQuickJumpTargets composes each row's status, worktree and
+// urgency order, so an empty "#" opens on the agents that need the user.
 func (c *AppController) syncAgentQuickJumpTargets(workspaces []agentsession.HerdrWorkspace, sessions []agentsession.Session) {
 	if c == nil || c.StateMachine == nil {
 		return
 	}
-	var targets []engine.QuickJumpTarget
-	for _, ws := range workspaces {
-		id := strings.TrimSpace(ws.WorkspaceID)
-		if id == "" {
-			continue
-		}
-		lbl := strings.TrimSpace(ws.Label)
-		if lbl == "" {
-			lbl = id
-		}
-		targets = append(targets, engine.QuickJumpTarget{
-			ID:       "ws:" + id,
-			Title:    fmt.Sprintf("Workspace %s · %s", id, lbl),
-			Subtitle: fmt.Sprintf("herdr workspace · %s", strings.TrimSpace(ws.AgentStatus)),
-			Kind:     "workspace",
-			Target:   id,
-			Tags:     []string{id, lbl, "herdr"},
-		})
-	}
-	for _, s := range sessions {
-		if !s.HerdrManaged || strings.TrimSpace(s.PaneID) == "" {
-			continue
-		}
-		targets = append(targets, engine.QuickJumpTarget{
-			ID:       "pane:" + s.PaneID,
-			Title:    fmt.Sprintf("%s · %s", s.Title, s.PaneID),
-			Subtitle: fmt.Sprintf("%s · %s", agentProviderLabel(s.Provider), safeAgentWorkspaceLabel(s)),
-			Kind:     "agent",
-			Target:   s.PaneID,
-			Tags:     []string{s.PaneID, s.WorkspaceID, s.WorkspaceLabel, s.Provider, s.AgentName},
-		})
-	}
 	c.Dispatch(engine.Event{
 		Type:             engine.EventSetQuickJumpTargets,
-		QuickJumpTargets: targets,
+		QuickJumpTargets: buildQuickJumpTargets(workspaces, sessions),
 	})
 }
 
@@ -811,7 +800,7 @@ func (c *AppController) AgentRefresh() {
 	if c.isClosed() {
 		return
 	}
-	go c.refreshAgentSessions()
+	c.startBackground(c.refreshAgentSessions)
 }
 
 func (c *AppController) agentRefreshRetryable() bool {

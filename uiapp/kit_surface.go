@@ -116,6 +116,7 @@ func FloatingSurface(opts mygo.WindowOptions, spec SurfaceSpec) mygo.WindowOptio
 
 type SurfaceHooks struct {
 	Dismiss             func()
+	ClearTransient      func()
 	RestoreFocus        func()
 	CanDismiss          func() bool
 	InPresentTransition func() bool
@@ -130,6 +131,9 @@ func BindFloatingSurface(win *mygo.Window, spec SurfaceSpec, hooks SurfaceHooks)
 		return
 	}
 	finishDismiss := func() {
+		if hooks.ClearTransient != nil {
+			hooks.ClearTransient()
+		}
 		if hooks.Dismiss != nil {
 			hooks.Dismiss()
 		}

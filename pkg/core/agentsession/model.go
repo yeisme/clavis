@@ -33,10 +33,20 @@ type Session struct {
 	Workspace        string    `json:"workspace,omitempty"`
 	WorkspaceID      string    `json:"workspaceId,omitempty"`
 	WorkspaceLabel   string    `json:"workspaceLabel,omitempty"`
+	WorkspacePath    string    `json:"workspacePath,omitempty"`
+	WorkspaceNumber  int       `json:"workspaceNumber,omitempty"`
+	PaneCount        int       `json:"paneCount,omitempty"`
+	TabCount         int       `json:"tabCount,omitempty"`
+	ActiveTabID      string    `json:"activeTabId,omitempty"`
 	PaneID           string    `json:"paneId,omitempty"`
 	TabID            string    `json:"tabId,omitempty"`
+	PaneTitle        string    `json:"paneTitle,omitempty"`
 	AgentName        string    `json:"agentName,omitempty"`
 	DisplayAgent     string    `json:"displayAgent,omitempty"`
+	AgentStatus      string    `json:"agentStatus,omitempty"`
+	StateChangeSeq   int64     `json:"stateChangeSeq,omitempty"`
+	AgentSessionKind string    `json:"agentSessionKind,omitempty"`
+	AgentSessionSrc  string    `json:"agentSessionSource,omitempty"`
 	InteractiveReady bool      `json:"interactiveReady,omitempty"`
 	Focused          bool      `json:"focused,omitempty"`
 	HerdrManaged     bool      `json:"herdrManaged,omitempty"`
